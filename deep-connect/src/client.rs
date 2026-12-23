@@ -1,0 +1,202 @@
+use crate::{
+    frame::{Context, Direction, Kind, MessageHeader, ReceiveFilter, BROADCAST},
+    sequence::NO_SESSION,
+    transport::{Incoming, Outgoing, Transport},
+    BlockCipher, ClientState, Credentials, Error, MacAddress, Radio, Random,
+};
+
+const NO_CHALLENGE: [u8; 8] = [0; 8];
+const CHANNELS: core::ops::RangeInclusive<u8> = 1..=13;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct Response {
+    pub len: usize,
+    pub rssi: i8,
+}
+
+/// Sends requests on the last known channel and waits for their responses.
+///
+/// Only responses to requests of the same instance are accepted, so create a new one per wake up.
+pub struct Client<'s, R, C, G> {
+    transport: Transport<R, C, G>,
+    credentials: Credentials,
+    state: &'s ClientState,
+    tuned_to: Option<u8>,
+    challenge: [u8; 8],
+    /// Counter of the oldest request which can still be answered
+    oldest_pending: u32,
+}
+
+impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
+    pub fn new(
+        radio: R,
+        cipher: C,
+        random: G,
+        credentials: Credentials,
+        state: &'s ClientState,
+    ) -> Self {
+        Self {
+            transport: Transport::new(radio, cipher, random),
+            credentials,
+            state,
+            tuned_to: None,
+            challenge: NO_CHALLENGE,
+            oldest_pending: state.sequence().counter.saturating_add(1),
+        }
+    }
+
+    pub fn is_channel_known(&self) -> bool {
+        self.state.channel().is_some()
+    }
+
+    /// Sends the request on the last known channel without checking for a server first
+    pub fn send(&mut self, request: &[u8]) -> Result<(), Error<R::Error>> {
+        let channel = self.state.channel().ok_or(Error::UnknownChannel)?;
+        self.tune_to(channel)?;
+        let server = self.state.server().unwrap_or(BROADCAST);
+        self.transmit(server, Kind::Request, request)
+    }
+
+    /// Waits for the response to `request`, which has to be the one passed to [`Client::send`].
+    ///
+    /// A server which does not know the session of this client, e.g. after a restart of one of
+    /// them, asks for a proof that the request is not a replay, `request` is sent again then.
+    /// A response not fitting into `response` is dropped.
+    pub fn receive(
+        &mut self,
+        request: &[u8],
+        response: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<Option<Response>, Error<R::Error>> {
+        let deadline = self.transport.deadline(timeout_ms);
+        while let Some(incoming) = self.next_answer(deadline)? {
+            match incoming.message.kind {
+                Kind::Welcome => {
+                    self.accept_welcome(&incoming);
+                    if self.challenge != NO_CHALLENGE {
+                        self.send(request)?;
+                    }
+                }
+                Kind::Response => {
+                    self.settle(&incoming);
+                    let payload = self.transport.payload(&incoming);
+                    let Some(target) = response.get_mut(..payload.len()) else {
+                        continue;
+                    };
+                    target.copy_from_slice(payload);
+                    return Ok(Some(Response {
+                        len: payload.len(),
+                        rssi: incoming.rssi,
+                    }));
+                }
+                Kind::Hello | Kind::Request => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Looks for a server on all channels, waiting up to `dwell_ms` on each of them, and remembers
+    /// its channel. Returns `None` and keeps the last known channel if there was no answer.
+    pub fn scan(&mut self, dwell_ms: u32) -> Result<Option<u8>, Error<R::Error>> {
+        let known = self.state.channel();
+        let others = CHANNELS.filter(|channel| Some(*channel) != known);
+        for channel in known.into_iter().chain(others) {
+            // the regulatory domain might forbid some of the channels
+            if self.tune_to(channel).is_err() {
+                continue;
+            }
+            self.transmit(BROADCAST, Kind::Hello, &[])?;
+            let deadline = self.transport.deadline(dwell_ms);
+            while let Some(incoming) = self.next_answer(deadline)? {
+                if incoming.message.kind == Kind::Welcome {
+                    self.accept_welcome(&incoming);
+                    return Ok(self.state.channel());
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn tune_to(&mut self, channel: u8) -> Result<(), R::Error> {
+        if self.tuned_to != Some(channel) {
+            self.tuned_to = None;
+            self.transport.radio.set_channel(channel)?;
+            self.tuned_to = Some(channel);
+        }
+        Ok(())
+    }
+
+    fn transmit(
+        &mut self,
+        receiver: MacAddress,
+        kind: Kind,
+        payload: &[u8],
+    ) -> Result<(), Error<R::Error>> {
+        let outgoing = Outgoing {
+            receiver,
+            network: self.credentials.network,
+            client: self.credentials.client,
+            message: MessageHeader {
+                kind,
+                reference: self.challenge,
+            },
+            payload,
+        };
+        let previous = self.state.sequence();
+        let sequence = previous.next(&mut self.transport.random);
+        self.state.set_sequence(sequence);
+        if sequence.session != previous.session {
+            self.oldest_pending = sequence.counter;
+        }
+        let context = Context {
+            key: &self.credentials.key,
+            direction: Direction::ToServer,
+            client_session: sequence.session,
+        };
+        self.transport.send(&context, sequence, &outgoing)
+    }
+
+    /// Returns the next frame answering one of the pending requests
+    fn next_answer(&mut self, deadline: u64) -> Result<Option<Incoming>, R::Error> {
+        let session = self.state.sequence().session;
+        if session == NO_SESSION {
+            return Ok(None);
+        }
+        let filter = ReceiveFilter {
+            network: self.credentials.network,
+            client: Some(self.credentials.client),
+        };
+        loop {
+            let incoming = self.transport.receive(
+                deadline,
+                &filter,
+                Direction::ToClient,
+                Some(session),
+                |_| Some(&self.credentials.key),
+            )?;
+            match incoming {
+                Some(incoming) if answered_counter(&incoming) < self.oldest_pending => {}
+                incoming => return Ok(incoming),
+            }
+        }
+    }
+
+    fn settle(&mut self, incoming: &Incoming) {
+        self.oldest_pending = answered_counter(incoming).saturating_add(1);
+        self.challenge = NO_CHALLENGE;
+    }
+
+    fn accept_welcome(&mut self, incoming: &Incoming) {
+        self.settle(incoming);
+        if let [channel, challenge @ ..] = self.transport.payload(incoming) {
+            // a strong signal is also received on the neighbouring channels
+            self.state.set_server(*channel, incoming.header.sender);
+            self.challenge = challenge.try_into().unwrap_or(NO_CHALLENGE);
+        }
+    }
+}
+
+fn answered_counter(incoming: &Incoming) -> u32 {
+    let [a, b, c, d, ..] = incoming.message.reference;
+    u32::from_be_bytes([a, b, c, d])
+}

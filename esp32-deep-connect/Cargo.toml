@@ -1,0 +1,16 @@
+[package]
+name = "esp32-deep-connect"
+version = "0.1.0"
+authors = ["hammer90"]
+edition = "2021"
+categories = ["embedded", "hardware-support"]
+keywords = ["wifi", "80211", "esp-idf", "esp32", "aes"]
+description = "Raw wifi frames, hardware AES and random numbers of the ESP32 for deep-connect"
+repository = "https://github.com/hammer90/esp32-deep-connect"
+license = "MIT"
+readme = "../README.md"
+
+[dependencies]
+deep-connect = { path = "../deep-connect" }
+esp-idf-sys = ">=0.38.1, <0.40"
+log = "0.4.34"

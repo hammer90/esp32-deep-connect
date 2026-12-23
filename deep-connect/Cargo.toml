@@ -1,0 +1,23 @@
+[package]
+name = "deep-connect"
+version = "0.1.0"
+authors = ["hammer90"]
+edition = "2021"
+categories = ["embedded", "no-std", "network-programming"]
+keywords = ["wifi", "80211", "deep-sleep", "aes", "ccm"]
+description = "Encrypted request/response messages over raw wifi frames without association"
+repository = "https://github.com/hammer90/esp32-deep-connect"
+license = "MIT"
+readme = "../README.md"
+
+[features]
+# in-memory radio and software AES for tests, needs std
+simulation = ["dep:aes"]
+
+[dependencies]
+aes = { version = "0.8.4", optional = true }
+
+[dev-dependencies]
+aes = "0.8.4"
+ccm = "0.5.0"
+deep-connect = { path = ".", features = ["simulation"] }

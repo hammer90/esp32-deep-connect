@@ -1,0 +1,190 @@
+//! In-memory replacement of the hardware for tests
+
+use std::{
+    collections::VecDeque,
+    convert::Infallible,
+    hash::{BuildHasher, Hasher, RandomState},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+use aes::{
+    cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit},
+    Aes256,
+};
+
+use crate::{Block, BlockCipher, Key, MacAddress, Radio, Random, ReceivedFrame};
+
+pub const RSSI: i8 = -42;
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct AirFrame {
+    pub channel: u8,
+    pub sender: MacAddress,
+    pub data: Vec<u8>,
+}
+
+struct Station {
+    address: MacAddress,
+    channel: u8,
+    received: VecDeque<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct AirState {
+    stations: Vec<Station>,
+    log: Vec<AirFrame>,
+    frames_to_lose: usize,
+}
+
+/// The medium shared by all [`SimulatedRadio`]s
+#[derive(Clone, Default)]
+pub struct Air {
+    inner: Arc<(Mutex<AirState>, Condvar)>,
+}
+
+impl Air {
+    pub fn radio(&self, address: MacAddress, channel: u8) -> SimulatedRadio {
+        let mut state = self.state();
+        state.stations.push(Station {
+            address,
+            channel,
+            received: VecDeque::new(),
+        });
+        SimulatedRadio {
+            station: state.stations.len() - 1,
+            address,
+            air: self.clone(),
+            start: Instant::now(),
+        }
+    }
+
+    /// Everything sent so far, including lost frames
+    pub fn log(&self) -> Vec<AirFrame> {
+        self.state().log.clone()
+    }
+
+    pub fn lose_next_frames(&self, count: usize) {
+        self.state().frames_to_lose = count;
+    }
+
+    pub fn move_station(&self, address: MacAddress, channel: u8) {
+        for station in &mut self.state().stations {
+            if station.address == address {
+                station.channel = channel;
+            }
+        }
+    }
+
+    /// Like an attacker with a radio of its own, not part of the log
+    pub fn inject(&self, channel: u8, data: &[u8]) {
+        self.deliver(&mut self.state(), channel, None, data);
+    }
+
+    fn state(&self) -> MutexGuard<'_, AirState> {
+        self.inner.0.lock().unwrap()
+    }
+
+    fn send(&self, sender: usize, data: &[u8]) {
+        let mut state = self.state();
+        let Station {
+            channel, address, ..
+        } = state.stations[sender];
+        state.log.push(AirFrame {
+            channel,
+            sender: address,
+            data: data.to_vec(),
+        });
+        if state.frames_to_lose > 0 {
+            state.frames_to_lose -= 1;
+            return;
+        }
+        self.deliver(&mut state, channel, Some(sender), data);
+    }
+
+    fn deliver(&self, state: &mut AirState, channel: u8, sender: Option<usize>, data: &[u8]) {
+        for (index, station) in state.stations.iter_mut().enumerate() {
+            if station.channel == channel && Some(index) != sender {
+                station.received.push_back(data.to_vec());
+            }
+        }
+        self.inner.1.notify_all();
+    }
+}
+
+pub struct SimulatedRadio {
+    station: usize,
+    address: MacAddress,
+    air: Air,
+    start: Instant,
+}
+
+impl Radio for SimulatedRadio {
+    type Error = Infallible;
+
+    fn address(&self) -> MacAddress {
+        self.address
+    }
+
+    fn channel(&self) -> Result<u8, Self::Error> {
+        Ok(self.air.state().stations[self.station].channel)
+    }
+
+    fn set_channel(&mut self, channel: u8) -> Result<(), Self::Error> {
+        self.air.state().stations[self.station].channel = channel;
+        Ok(())
+    }
+
+    fn send(&mut self, frame: &[u8]) -> Result<(), Self::Error> {
+        self.air.send(self.station, frame);
+        Ok(())
+    }
+
+    fn receive(
+        &mut self,
+        buffer: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<Option<ReceivedFrame>, Self::Error> {
+        let (mut state, _) = self
+            .air
+            .inner
+            .1
+            .wait_timeout_while(
+                self.air.state(),
+                Duration::from_millis(timeout_ms.into()),
+                |state| state.stations[self.station].received.is_empty(),
+            )
+            .unwrap();
+        let frame = state.stations[self.station].received.pop_front();
+        Ok(frame.map(|frame| {
+            let len = frame.len().min(buffer.len());
+            buffer[..len].copy_from_slice(&frame[..len]);
+            ReceivedFrame { len, rssi: RSSI }
+        }))
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+}
+
+pub struct SoftwareAes;
+
+impl BlockCipher for SoftwareAes {
+    fn encrypt_block(&mut self, key: &Key, block: &mut Block) {
+        Aes256::new(GenericArray::from_slice(key.as_bytes()))
+            .encrypt_block(GenericArray::from_mut_slice(block));
+    }
+}
+
+/// Differs on each call, but is not suited for anything besides tests
+pub struct TestRandom;
+
+impl Random for TestRandom {
+    fn fill(&mut self, buffer: &mut [u8]) {
+        for chunk in buffer.chunks_mut(8) {
+            let random = RandomState::new().build_hasher().finish().to_ne_bytes();
+            chunk.copy_from_slice(&random[..chunk.len()]);
+        }
+    }
+}
