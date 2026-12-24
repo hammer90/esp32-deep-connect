@@ -1,0 +1,279 @@
+//! Several servers sharing the same clients: beacons tell the others who is the primary one and
+//! what is known about the sessions of the clients.
+
+use core::cmp::Reverse;
+
+use crate::{
+    frame::{Context, Direction, Header},
+    peer::PeerState,
+    sequence::{random_token, Challenge, Sequence, NO_CHALLENGE, NO_SESSION},
+    Key, MacAddress, Peer, Random,
+};
+
+/// Servers which can share the same clients
+pub const MAX_SERVERS: usize = 8;
+
+/// Client id of the frames exchanged between servers, can't be used by a client then
+pub(crate) const SERVERS: u8 = 0;
+
+pub(crate) const BEACON_INTERVAL_MS: u64 = 1_000;
+/// Has to outlast a server which is busy with storing a message
+const PRIMARY_TIMEOUT_MS: u64 = 10_000;
+const ELECTION_STAGGER_MS: u64 = 2 * BEACON_INTERVAL_MS;
+/// Keeps the radio of the client active, but a primary server needs about 50 ms per message and
+/// might be busy with another one
+const TAKEOVER_DELAY_MS: u32 = 300;
+const TAKEOVER_STAGGER_MS: u32 = 100;
+
+const SECONDARY: u8 = 0;
+const MAX_SENIORITY: u8 = 60;
+
+const MAX_PEERS_PER_BEACON: usize = 16;
+const PEER_LEN: usize = 1 + PeerState::LEN;
+const TOKEN_LEN: usize = 8;
+const ANSWERS: usize = 1 + TOKEN_LEN + 1;
+pub(crate) const MAX_BEACON_LEN: usize =
+    ANSWERS + (MAX_SERVERS - 1) * TOKEN_LEN + MAX_PEERS_PER_BEACON * PEER_LEN;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Role {
+    /// Answers the clients
+    Primary,
+    /// Receives the requests as well, but only answers if the primary server does not
+    Secondary,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Member {
+    address: MacAddress,
+    last: Sequence,
+    /// Has to be answered to prove our own session
+    challenge: Challenge,
+    /// Our own challenge which proved the session of this member, it can't prove another one
+    proven_by: Challenge,
+    heard_at: u64,
+}
+
+const VACANT: Member = Member {
+    address: [0; 6],
+    last: Sequence::uninited(),
+    challenge: NO_CHALLENGE,
+    proven_by: NO_CHALLENGE,
+    heard_at: 0,
+};
+
+impl Member {
+    fn is_vacant(&self) -> bool {
+        self.address == VACANT.address
+    }
+
+    fn is_alive(&self, now: u64) -> bool {
+        self.last.session != NO_SESSION && now < self.heard_at + PRIMARY_TIMEOUT_MS
+    }
+}
+
+pub(crate) struct Group {
+    key: Key,
+    own_address: MacAddress,
+    challenge: Challenge,
+    members: [Member; MAX_SERVERS - 1],
+    /// Number of beacons sent as primary server, but limited. A server which just became the
+    /// primary one gives way to an established one.
+    seniority: u8,
+    primary_heard_at: u64,
+    next_beacon_at: u64,
+    next_peer: usize,
+}
+
+impl Group {
+    pub fn new(key: Key, own_address: MacAddress, random: &mut impl Random, now: u64) -> Self {
+        Self {
+            key,
+            own_address,
+            challenge: random_token(random),
+            members: [VACANT; MAX_SERVERS - 1],
+            seniority: SECONDARY,
+            primary_heard_at: now,
+            next_beacon_at: now,
+            next_peer: 0,
+        }
+    }
+
+    pub fn context(&self) -> Context<'_> {
+        Context {
+            key: &self.key,
+            direction: Direction::BetweenServers,
+            client_session: NO_SESSION,
+        }
+    }
+
+    pub fn role(&self) -> Role {
+        match self.seniority {
+            SECONDARY => Role::Secondary,
+            _ => Role::Primary,
+        }
+    }
+
+    pub fn contains(&self, address: MacAddress) -> bool {
+        self.members.iter().any(|member| member.address == address)
+    }
+
+    pub fn has_company(&self, now: u64) -> bool {
+        self.members.iter().any(|member| member.is_alive(now))
+    }
+
+    pub fn next_beacon_at(&self) -> u64 {
+        self.next_beacon_at
+    }
+
+    /// How long to wait for the response of the primary server
+    pub fn takeover_delay_ms(&self, now: u64) -> u32 {
+        TAKEOVER_DELAY_MS + self.position(now) as u32 * TAKEOVER_STAGGER_MS
+    }
+
+    /// Returns whether a beacon has to be sent now
+    pub fn advance(&mut self, now: u64) -> bool {
+        let election_at = self.primary_heard_at
+            + PRIMARY_TIMEOUT_MS
+            + self.position(now) as u64 * ELECTION_STAGGER_MS;
+        let is_elected = self.role() == Role::Secondary && now >= election_at;
+        if !is_elected && now < self.next_beacon_at {
+            return false;
+        }
+        if is_elected || self.role() == Role::Primary {
+            self.seniority = (self.seniority + 1).min(MAX_SENIORITY);
+        }
+        self.next_beacon_at = now + BEACON_INTERVAL_MS;
+        true
+    }
+
+    /// Number of servers which take over before this one
+    fn position(&self, now: u64) -> usize {
+        self.members
+            .iter()
+            .filter(|member| member.is_alive(now) && member.address < self.own_address)
+            .count()
+    }
+
+    /// Continues with the remaining peers in the next beacon if they do not fit into a single one
+    pub fn write_beacon(&mut self, peers: &[Peer], beacon: &mut [u8; MAX_BEACON_LEN]) -> usize {
+        let count = peers.len().min(MAX_PEERS_PER_BEACON);
+        let start = self.next_peer;
+        self.next_peer = (start + count) % peers.len().max(1);
+        self.write(peers.iter().cycle().skip(start).take(count), beacon)
+    }
+
+    pub fn write<'p>(
+        &self,
+        peers: impl Iterator<Item = &'p Peer>,
+        beacon: &mut [u8; MAX_BEACON_LEN],
+    ) -> usize {
+        let answers = self
+            .members
+            .iter()
+            .filter(|member| member.challenge != NO_CHALLENGE);
+        beacon[0] = self.seniority;
+        beacon[1..ANSWERS - 1].copy_from_slice(&self.challenge);
+        beacon[ANSWERS - 1] = answers.clone().count() as u8;
+        let mut len = ANSWERS;
+        for member in answers {
+            beacon[len..len + TOKEN_LEN].copy_from_slice(&member.challenge);
+            len += TOKEN_LEN;
+        }
+        for peer in peers {
+            beacon[len] = peer.client;
+            beacon[len + 1..len + PEER_LEN].copy_from_slice(&peer.state.to_bytes());
+            len += PEER_LEN;
+        }
+        len
+    }
+
+    /// Returns what the sender knows about the clients, nothing if the beacon might be a replay
+    pub fn accept<'b>(
+        &mut self,
+        header: &Header,
+        beacon: &'b [u8],
+        random: &mut impl Random,
+        now: u64,
+    ) -> impl Iterator<Item = (u8, PeerState)> + 'b {
+        let peers = self.accept_sender(header, beacon, random, now);
+        peers
+            .unwrap_or_default()
+            .as_chunks::<PEER_LEN>()
+            .0
+            .iter()
+            .map(|[client, state @ ..]| (*client, PeerState::from_bytes(state)))
+    }
+
+    fn accept_sender<'b>(
+        &mut self,
+        header: &Header,
+        beacon: &'b [u8],
+        random: &mut impl Random,
+        now: u64,
+    ) -> Option<&'b [u8]> {
+        let (&[seniority, ref challenge @ .., answer_count], remaining) =
+            beacon.split_first_chunk::<ANSWERS>()?;
+        let (answers, peers) = remaining.split_at_checked(usize::from(answer_count) * TOKEN_LEN)?;
+
+        let own_challenge = self.challenge;
+        let index = self.index_of(header.sender, random);
+        let member = &mut self.members[index];
+        let is_known_session = header.sequence.session == member.last.session;
+        if is_known_session && header.sequence.counter <= member.last.counter {
+            return None;
+        }
+        member.challenge = *challenge;
+        if !is_known_session {
+            if member.proven_by == own_challenge {
+                self.challenge = random_token(random);
+                return None;
+            }
+            if !answers
+                .chunks(TOKEN_LEN)
+                .any(|answer| answer == own_challenge)
+            {
+                return None;
+            }
+            member.proven_by = own_challenge;
+        }
+        member.last = header.sequence;
+        member.heard_at = now;
+
+        if seniority != SECONDARY {
+            self.hear_primary(seniority, header.sender, now);
+        }
+        Some(peers)
+    }
+
+    fn hear_primary(&mut self, seniority: u8, address: MacAddress, now: u64) {
+        let is_outranked =
+            (seniority, Reverse(address)) > (self.seniority, Reverse(self.own_address));
+        if is_outranked {
+            self.seniority = SECONDARY;
+            self.primary_heard_at = now;
+        }
+    }
+
+    fn index_of(&mut self, address: MacAddress, random: &mut impl Random) -> usize {
+        if let Some(index) = self
+            .members
+            .iter()
+            .position(|member| member.address == address)
+        {
+            return index;
+        }
+        let index = (0..self.members.len())
+            .min_by_key(|&index| {
+                let member = &self.members[index];
+                (!member.is_vacant(), member.heard_at)
+            })
+            .unwrap_or_default();
+        if !self.members[index].is_vacant() {
+            // otherwise recorded beacons of the forgotten server would be accepted again
+            self.challenge = random_token(random);
+        }
+        self.members[index] = Member { address, ..VACANT };
+        index
+    }
+}

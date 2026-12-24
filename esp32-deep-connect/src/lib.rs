@@ -5,7 +5,7 @@ mod radio;
 mod random;
 
 pub use aes::EspAes;
-pub use radio::EspRadio;
+pub use radio::{resume_receiving, EspRadio};
 pub use random::EspRandom;
 
 pub type EspClient<'s> = deep_connect::Client<'s, EspRadio, EspAes, EspRandom>;

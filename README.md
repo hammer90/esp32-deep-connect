@@ -35,10 +35,14 @@ let peers = vec![Peer::new(id, key)];
 let mut server = EspServer::new(EspRadio::start(filter)?, EspAes::default(), EspRandom, network, peers);
 
 if let Some(request) = server.receive(&mut buffer, 500)? {
-    server.respond(request.reply_to, b"answer")?;
+    // always present as long as there is a single server
+    if let Some(reply_to) = request.reply_to {
+        server.respond(reply_to, b"answer")?;
+    }
 }
 ```
 
+- [Several servers](#multiple-servers) can share the same clients.
 - A message has to fit into a single frame (`MAX_PAYLOAD_LEN`, 1439 bytes), it is never split.
 - `scan` tries all channels and is never started by the library itself.
 - The feature `simulation` of `deep-connect` offers an in-memory radio and a software AES for tests.
@@ -63,7 +67,7 @@ Frames are sent to the MAC address of the station interface of the last known se
 
 ## Exchange
 
-There are four kinds of messages, all of them encrypted and authenticated with the key of the client:
+There are four kinds of messages between client and server, all of them encrypted and authenticated with the key of the client:
 
 | kind     | direction | reference                | payload                            |
 |----------|-----------|--------------------------|------------------------------------|
@@ -72,7 +76,7 @@ There are four kinds of messages, all of them encrypted and authenticated with t
 | Request  | to server | challenge, if any        | request of the application         |
 | Response | to client | counter of the request   | response of the application        |
 
-Usually only the last two are needed:
+Usually only the last two are needed (see [below](#beacons) for the `Beacon` between several servers):
 
 ```
 client                      server
@@ -152,8 +156,45 @@ A client does not listen for beacons instead of sending a `Hello`, because it wo
 
 ## Multiple servers
 
-Nothing is negotiated, so each server knowing the keys can decrypt all requests, also the ones addressed to another server.
-What is still missing: a client answers the challenge of one server per request only, so a second server would keep asking for a proof.
+Up to 8 servers can share the same clients. They need the same `NetworkId`, the same peers, the same channel (e.g. because all of them are connected to the same router) and a common key, which is not known by the clients:
+
+```rust
+let mut server = EspServer::new(radio, EspAes::default(), EspRandom, network, peers)
+    .with_group(group_key);
+
+if let Some(request) = server.receive(&mut buffer, 500)? {
+    store(&buffer[..request.len]);
+    if let Some(reply_to) = request.reply_to {
+        server.respond(reply_to, b"answer")?;
+    }
+}
+// may change with each call of receive, e.g. to open an access point
+let is_primary = server.role() == Role::Primary;
+```
+
+All of them receive each request, no matter to which address it was sent, but only the primary one answers. The clients are not aware of the other servers: they accept the response of each server knowing their key and send the next request to the one which answered.
+The client id 0 is reserved for the frames between the servers.
+
+### Beacons
+
+Each server broadcasts an encrypted `Beacon` per second (and before each challenge) with
+
+- its role and for how long it is the primary server
+- a random challenge of its own and the last ones of the other servers. The beacons of a server are trusted as soon as it repeated the challenge of the receiver, so recorded ones are ignored.
+- the last session, counter and pending challenge of up to 16 clients, further clients follow with the next beacon
+
+So a client has to answer the challenge of the primary server only, the other ones know it as well. A server which starts late or again learns the sessions within a few seconds.
+There is no transfer of missed requests: what a server did not receive on its own is lost for this server.
+
+### Roles
+
+- A server starts as secondary one and becomes the primary one if it does not hear any for 10 s. If there are several candidates, the one with the lowest address is the first, the next ones wait 2 s longer each.
+- A restarted server therefore stays a secondary one if another one took over in the meantime.
+- Two primary servers are possible for a while, e.g. if they were on different channels. As soon as they hear each other the one with the shorter time in this role (counted up to 60 s) gives way, the address only decides a draw. Both answer the clients in the meantime.
+- A secondary server waits for the response of the primary one before it returns a request. If there is none within 300 ms (100 ms more for each server with a lower address) it returns the request with a `reply_to`, so clients are answered in the first seconds after a crash too. This needs a known session: scans and challenges are left to the primary server.
+- If another request arrives in the meantime, the first one is returned without a `reply_to`, receiving both is more important.
+
+`receive` has to be called regularly, a primary server which is blocked for more than 10 s is replaced.
 
 ## Tests
 

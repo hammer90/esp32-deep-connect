@@ -37,6 +37,7 @@ pub const MAX_PAYLOAD_LEN: usize = MAX_FRAME_LEN - MIN_FRAME_LEN;
 pub(crate) enum Direction {
     ToServer = 1,
     ToClient = 2,
+    BetweenServers = 3,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -45,13 +46,20 @@ pub(crate) enum Kind {
     Request = 2,
     Welcome = 3,
     Response = 4,
+    Beacon = 5,
 }
 
 impl Kind {
     fn from_byte(byte: u8) -> Option<Self> {
-        [Self::Hello, Self::Request, Self::Welcome, Self::Response]
-            .into_iter()
-            .find(|kind| *kind as u8 == byte)
+        [
+            Self::Hello,
+            Self::Request,
+            Self::Welcome,
+            Self::Response,
+            Self::Beacon,
+        ]
+        .into_iter()
+        .find(|kind| *kind as u8 == byte)
     }
 }
 
@@ -121,6 +129,16 @@ pub(crate) struct MessageHeader {
 }
 
 impl MessageHeader {
+    pub fn answer_to(kind: Kind, counter: u32) -> Self {
+        let mut reference = [0; 8];
+        reference[..4].copy_from_slice(&counter.to_be_bytes());
+        Self { kind, reference }
+    }
+
+    pub fn answered_counter(&self) -> u32 {
+        u32::from_be_bytes(array(&self.reference[..4]))
+    }
+
     fn read(plain: &[u8]) -> Option<Self> {
         Some(Self {
             kind: Kind::from_byte(plain[0])?,
@@ -138,7 +156,7 @@ impl MessageHeader {
 pub(crate) struct Context<'a> {
     pub key: &'a Key,
     pub direction: Direction,
-    /// Session of the client the frame belongs to
+    /// Session of the client the frame belongs to, none between servers
     pub client_session: Session,
 }
 
@@ -206,7 +224,7 @@ impl Context<'_> {
     }
 }
 
-fn array<const N: usize>(slice: &[u8]) -> [u8; N] {
+pub(crate) fn array<const N: usize>(slice: &[u8]) -> [u8; N] {
     let mut array = [0; N];
     array.copy_from_slice(slice);
     array

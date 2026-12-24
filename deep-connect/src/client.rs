@@ -1,11 +1,10 @@
 use crate::{
     frame::{Context, Direction, Kind, MessageHeader, ReceiveFilter, BROADCAST},
-    sequence::NO_SESSION,
+    sequence::{Challenge, NO_CHALLENGE, NO_SESSION},
     transport::{Incoming, Outgoing, Transport},
     BlockCipher, ClientState, Credentials, Error, MacAddress, Radio, Random,
 };
 
-const NO_CHALLENGE: [u8; 8] = [0; 8];
 const CHANNELS: core::ops::RangeInclusive<u8> = 1..=13;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -22,7 +21,7 @@ pub struct Client<'s, R, C, G> {
     credentials: Credentials,
     state: &'s ClientState,
     tuned_to: Option<u8>,
-    challenge: [u8; 8],
+    challenge: Challenge,
     /// Counter of the oldest request which can still be answered
     oldest_pending: u32,
 }
@@ -79,6 +78,10 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
                 }
                 Kind::Response => {
                     self.settle(&incoming);
+                    if let Some(channel) = self.state.channel() {
+                        // another server might have taken over
+                        self.state.set_server(channel, incoming.header.sender);
+                    }
                     let payload = self.transport.payload(&incoming);
                     let Some(target) = response.get_mut(..payload.len()) else {
                         continue;
@@ -89,7 +92,7 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
                         rssi: incoming.rssi,
                     }));
                 }
-                Kind::Hello | Kind::Request => {}
+                Kind::Hello | Kind::Request | Kind::Beacon => {}
             }
         }
         Ok(None)
@@ -167,22 +170,22 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
             client: Some(self.credentials.client),
         };
         loop {
-            let incoming = self.transport.receive(
-                deadline,
-                &filter,
-                Direction::ToClient,
-                Some(session),
-                |_| Some(&self.credentials.key),
-            )?;
+            let incoming = self.transport.receive(deadline, &filter, |_| {
+                Some(Context {
+                    key: &self.credentials.key,
+                    direction: Direction::ToClient,
+                    client_session: session,
+                })
+            })?;
             match incoming {
-                Some(incoming) if answered_counter(&incoming) < self.oldest_pending => {}
+                Some(incoming) if incoming.message.answered_counter() < self.oldest_pending => {}
                 incoming => return Ok(incoming),
             }
         }
     }
 
     fn settle(&mut self, incoming: &Incoming) {
-        self.oldest_pending = answered_counter(incoming).saturating_add(1);
+        self.oldest_pending = incoming.message.answered_counter().saturating_add(1);
         self.challenge = NO_CHALLENGE;
     }
 
@@ -194,9 +197,4 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
             self.challenge = challenge.try_into().unwrap_or(NO_CHALLENGE);
         }
     }
-}
-
-fn answered_counter(incoming: &Incoming) -> u32 {
-    let [a, b, c, d, ..] = incoming.message.reference;
-    u32::from_be_bytes([a, b, c, d])
 }

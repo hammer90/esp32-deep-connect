@@ -1,34 +1,15 @@
-use std::{
-    collections::HashSet,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    thread::{self, JoinHandle},
-};
+mod common;
 
+use std::{collections::HashSet, thread};
+
+use common::*;
 use deep_connect::{
-    simulation::{Air, AirFrame, SimulatedRadio, SoftwareAes, TestRandom, RSSI},
-    Client, ClientState, Credentials, Error, Key, MacAddress, NetworkId, Peer, Server,
-    MAX_PAYLOAD_LEN,
+    simulation::{Air, AirFrame, SoftwareAes, TestRandom},
+    ClientState, Error, Key, MacAddress, Peer, Server, MAX_PAYLOAD_LEN,
 };
 
-const NETWORK: NetworkId = NetworkId::from_name("test");
-const KEY: Key = Key::new([1; 32]);
-const CLIENT: MacAddress = [2, 0, 0, 0, 0, 1];
 const SERVER: MacAddress = [2, 0, 0, 0, 0, 2];
 const SERVER_CHANNEL: u8 = 6;
-const TIMEOUT_MS: u32 = 300;
-const DWELL_MS: u32 = 30;
-
-type TestClient<'s> = Client<'s, SimulatedRadio, SoftwareAes, TestRandom>;
-
-/// Answers each request with the same bytes in reverse order
-struct EchoServer {
-    stop: Arc<AtomicBool>,
-    requests: Arc<Mutex<Vec<Vec<u8>>>>,
-    handle: Option<JoinHandle<()>>,
-}
 
 impl EchoServer {
     fn start(air: &Air) -> Self {
@@ -36,69 +17,14 @@ impl EchoServer {
     }
 
     fn start_with_key(air: &Air, key: Key) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let requests = Arc::new(Mutex::new(vec![]));
-        let mut server = Server::new(
+        Self::spawn(Server::new(
             air.radio(SERVER, SERVER_CHANNEL),
             SoftwareAes,
             TestRandom,
             NETWORK,
             vec![Peer::new(6, Key::new([6; 32])), Peer::new(7, key)],
-        );
-        let is_stopped = stop.clone();
-        let received = requests.clone();
-        let handle = thread::spawn(move || {
-            let mut buffer = [0; MAX_PAYLOAD_LEN];
-            while !is_stopped.load(Ordering::Relaxed) {
-                if let Some(request) = server.receive(&mut buffer, 5).unwrap() {
-                    assert_eq!(request.client, 7);
-                    assert_eq!(request.rssi, RSSI);
-                    let mut data = buffer[..request.len].to_vec();
-                    received.lock().unwrap().push(data.clone());
-                    data.reverse();
-                    server.respond(request.reply_to, &data).unwrap();
-                }
-            }
-        });
-        Self {
-            stop,
-            requests,
-            handle: Some(handle),
-        }
+        ))
     }
-
-    fn stop(mut self) -> Vec<Vec<u8>> {
-        self.stop.store(true, Ordering::Relaxed);
-        self.handle.take().unwrap().join().unwrap();
-        let requests = self.requests.lock().unwrap();
-        requests.clone()
-    }
-}
-
-fn wake_up<'s>(air: &Air, state: &'s ClientState) -> TestClient<'s> {
-    let credentials = Credentials {
-        network: NETWORK,
-        client: 7,
-        key: KEY,
-    };
-    Client::new(
-        air.radio(CLIENT, 1),
-        SoftwareAes,
-        TestRandom,
-        credentials,
-        state,
-    )
-}
-
-fn receive(client: &mut TestClient, request: &[u8]) -> Option<Vec<u8>> {
-    let mut buffer = [0; MAX_PAYLOAD_LEN];
-    client
-        .receive(request, &mut buffer, TIMEOUT_MS)
-        .unwrap()
-        .map(|response| {
-            assert_eq!(response.rssi, RSSI);
-            buffer[..response.len].to_vec()
-        })
 }
 
 fn exchange(client: &mut TestClient, request: &[u8]) -> Option<Vec<u8>> {
@@ -118,14 +44,6 @@ fn inject_all(air: &Air, frames: &[AirFrame]) {
     for frame in frames {
         air.inject(SERVER_CHANNEL, &frame.data);
     }
-}
-
-fn sent_by(frames: &[AirFrame], sender: MacAddress) -> Vec<AirFrame> {
-    frames
-        .iter()
-        .filter(|frame| frame.sender == sender)
-        .cloned()
-        .collect()
 }
 
 #[test]

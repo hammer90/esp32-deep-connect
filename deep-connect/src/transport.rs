@@ -2,8 +2,8 @@ use core::{fmt, ops::Range};
 
 use crate::{
     frame::{Context, Direction, Header, MessageHeader, ReceiveFilter, MAX_PAYLOAD_LEN},
-    sequence::{Sequence, Session},
-    BlockCipher, Key, MacAddress, NetworkId, Radio, Random, MAX_FRAME_LEN,
+    sequence::Sequence,
+    BlockCipher, MacAddress, NetworkId, Radio, Random, MAX_FRAME_LEN,
 };
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -42,6 +42,7 @@ pub(crate) struct Outgoing<'a> {
 }
 
 pub(crate) struct Incoming {
+    pub direction: Direction,
     pub header: Header,
     pub message: MessageHeader,
     pub payload: Range<usize>,
@@ -68,6 +69,10 @@ impl<R: Radio, C: BlockCipher, G: Random> Transport<R, C, G> {
 
     pub fn payload(&self, incoming: &Incoming) -> &[u8] {
         &self.frame[incoming.payload.clone()]
+    }
+
+    pub fn payload_and_random(&mut self, incoming: &Incoming) -> (&[u8], &mut G) {
+        (&self.frame[incoming.payload.clone()], &mut self.random)
     }
 
     pub fn deadline(&self, timeout_ms: u32) -> u64 {
@@ -100,15 +105,12 @@ impl<R: Radio, C: BlockCipher, G: Random> Transport<R, C, G> {
         Ok(self.radio.send(&self.frame[..len])?)
     }
 
-    /// Returns the next authentic frame. `client_session` is `None` for frames sent to the server,
-    /// as they bring it along.
+    /// Returns the next authentic frame, the ones without a context are dropped
     pub fn receive<'k>(
         &mut self,
         deadline: u64,
         filter: &ReceiveFilter,
-        direction: Direction,
-        client_session: Option<Session>,
-        key_of: impl Fn(u8) -> Option<&'k Key>,
+        context_of: impl Fn(&Header) -> Option<Context<'k>>,
     ) -> Result<Option<Incoming>, R::Error> {
         loop {
             let remaining = deadline.saturating_sub(self.radio.now_ms());
@@ -125,16 +127,12 @@ impl<R: Radio, C: BlockCipher, G: Random> Transport<R, C, G> {
                 continue;
             }
             let header = Header::read(frame, filter.network);
-            let Some(key) = key_of(header.client) else {
+            let Some(context) = context_of(&header) else {
                 continue;
-            };
-            let context = Context {
-                key,
-                direction,
-                client_session: client_session.unwrap_or(header.sequence.session),
             };
             if let Some((message, payload)) = context.open(&mut self.cipher, frame) {
                 return Ok(Some(Incoming {
+                    direction: context.direction,
                     header,
                     message,
                     payload,

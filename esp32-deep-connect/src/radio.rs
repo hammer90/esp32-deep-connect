@@ -84,10 +84,16 @@ impl EspRadio {
             esp!(esp_wifi_set_ps(wifi_ps_type_t_WIFI_PS_NONE))?;
             esp!(esp_wifi_set_promiscuous_filter(&data_frames))?;
             esp!(esp_wifi_set_promiscuous_rx_cb(Some(on_frame)))?;
-            esp!(esp_wifi_set_promiscuous(true))?;
         }
+        resume_receiving()?;
         Ok(radio)
     }
+}
+
+/// Call this after changing the mode of the wifi while an [`EspRadio`] exists, e.g. to enable the
+/// access point. ESP-IDF does not specify whether the promiscuous mode survives that.
+pub fn resume_receiving() -> Result<(), EspError> {
+    esp!(unsafe { esp_wifi_set_promiscuous(true) })
 }
 
 impl Drop for EspRadio {

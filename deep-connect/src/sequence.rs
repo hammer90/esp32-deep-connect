@@ -4,6 +4,11 @@ pub type Session = [u8; 8];
 
 pub const NO_SESSION: Session = [0; 8];
 
+/// Random bytes, whoever repeats them proves that a frame is not a recorded one
+pub type Challenge = [u8; 8];
+
+pub const NO_CHALLENGE: Challenge = [0; 8];
+
 /// Every frame of a sender uses another pair of session and counter, which makes its nonce unique.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct Sequence {

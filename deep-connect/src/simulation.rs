@@ -38,12 +38,27 @@ struct AirState {
 }
 
 /// The medium shared by all [`SimulatedRadio`]s
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Air {
     inner: Arc<(Mutex<AirState>, Condvar)>,
+    speed: u32,
+}
+
+impl Default for Air {
+    fn default() -> Self {
+        Self::accelerated(1)
+    }
 }
 
 impl Air {
+    /// The time of all radios passes `speed` times faster
+    pub fn accelerated(speed: u32) -> Self {
+        Self {
+            inner: Default::default(),
+            speed,
+        }
+    }
+
     pub fn radio(&self, address: MacAddress, channel: u8) -> SimulatedRadio {
         let mut state = self.state();
         state.stations.push(Station {
@@ -151,7 +166,7 @@ impl Radio for SimulatedRadio {
             .1
             .wait_timeout_while(
                 self.air.state(),
-                Duration::from_millis(timeout_ms.into()),
+                Duration::from_millis(timeout_ms.into()) / self.air.speed,
                 |state| state.stations[self.station].received.is_empty(),
             )
             .unwrap();
@@ -164,7 +179,7 @@ impl Radio for SimulatedRadio {
     }
 
     fn now_ms(&self) -> u64 {
-        self.start.elapsed().as_millis() as u64
+        (self.start.elapsed() * self.air.speed).as_millis() as u64
     }
 }
 
