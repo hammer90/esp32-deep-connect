@@ -1,6 +1,6 @@
 use std::{
     ffi::{c_int, c_void},
-    slice,
+    ptr, slice,
     sync::{
         mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
         Mutex, MutexGuard, PoisonError,
@@ -11,14 +11,15 @@ use std::{
 
 use deep_connect::{MacAddress, Radio, ReceiveFilter, ReceivedFrame};
 use esp_idf_sys::{
-    esp, esp_80211_tx_info_t, esp_err_t, esp_wifi_80211_tx, esp_wifi_get_channel, esp_wifi_get_mac,
+    esp, esp_80211_tx_info_t, esp_err_t, esp_event_base_t, esp_event_handler_register,
+    esp_event_handler_unregister, esp_wifi_80211_tx, esp_wifi_get_channel, esp_wifi_get_mac,
     esp_wifi_register_80211_tx_cb, esp_wifi_set_channel, esp_wifi_set_promiscuous,
     esp_wifi_set_promiscuous_filter, esp_wifi_set_promiscuous_rx_cb, esp_wifi_set_ps,
-    wifi_interface_t_WIFI_IF_STA, wifi_promiscuous_filter_t, wifi_promiscuous_pkt_t,
-    wifi_promiscuous_pkt_type_t, wifi_promiscuous_pkt_type_t_WIFI_PKT_DATA,
+    wifi_interface_t, wifi_interface_t_WIFI_IF_STA, wifi_promiscuous_filter_t,
+    wifi_promiscuous_pkt_t, wifi_promiscuous_pkt_type_t, wifi_promiscuous_pkt_type_t_WIFI_PKT_DATA,
     wifi_ps_type_t_WIFI_PS_NONE, wifi_second_chan_t_WIFI_SECOND_CHAN_NONE,
     wifi_tx_status_t_WIFI_SEND_SUCCESS, EspError, ESP_ERR_INVALID_STATE, ESP_ERR_NO_MEM,
-    WIFI_PROMIS_FILTER_MASK_DATA,
+    ESP_EVENT_ANY_ID, WIFI_EVENT, WIFI_PROMIS_FILTER_MASK_DATA,
 };
 use log::warn;
 
@@ -31,6 +32,18 @@ const DEFAULT_TRANSMISSIONS: u8 = 32;
 extern "C" {
     /// Part of libpp.a without being declared in any header of ESP-IDF
     fn esp_wifi_internal_set_retry_counter(short_frames: c_int, long_frames: c_int) -> esp_err_t;
+    /// Part of libpp.a without being declared in any header of ESP-IDF
+    fn ic_rx_disable_bssid_check(interface: wifi_interface_t);
+}
+
+/// The hardware only acknowledges what passes its filter. The driver limits that to the BSSID of
+/// the access point each time the station connects or scans.
+fn acknowledge_any_bssid() {
+    unsafe { ic_rx_disable_bssid_check(wifi_interface_t_WIFI_IF_STA) };
+}
+
+unsafe extern "C" fn on_wifi_event(_: *mut c_void, _: esp_event_base_t, _: i32, _: *mut c_void) {
+    acknowledge_any_bssid();
 }
 
 fn set_max_transmissions(count: u8) -> Result<(), EspError> {
@@ -66,12 +79,14 @@ pub struct Transmission {
 struct TransmissionLog {
     started: Option<Instant>,
     last: Option<Transmission>,
+    unreported_failure: Option<Transmission>,
 }
 
 /// The callback of the wifi driver has no context argument
 static TRANSMISSIONS: Mutex<TransmissionLog> = Mutex::new(TransmissionLog {
     started: None,
     last: None,
+    unreported_failure: None,
 });
 
 fn transmissions() -> MutexGuard<'static, TransmissionLog> {
@@ -98,7 +113,7 @@ pub struct EspRadio {
 
 impl EspRadio {
     /// The wifi has to be started with an enabled station interface and must stay so until this is
-    /// dropped.
+    /// dropped, the same applies to the default event loop.
     pub fn start(filter: ReceiveFilter) -> Result<Self, EspError> {
         let (sender, queue) = sync_channel(RECEIVE_QUEUE_LEN);
         {
@@ -130,7 +145,14 @@ impl EspRadio {
             esp!(esp_wifi_set_promiscuous_filter(&data_frames))?;
             esp!(esp_wifi_set_promiscuous_rx_cb(Some(on_frame)))?;
             esp!(esp_wifi_register_80211_tx_cb(Some(on_sent)))?;
+            esp!(esp_event_handler_register(
+                WIFI_EVENT,
+                ESP_EVENT_ANY_ID,
+                Some(on_wifi_event),
+                ptr::null_mut()
+            ))?;
         }
+        acknowledge_any_bssid();
         resume_receiving()?;
         Ok(radio)
     }
@@ -163,7 +185,10 @@ impl Drop for EspRadio {
                 warn!("failed to restore the maximum of transmissions: {}", e);
             }
         }
-        unsafe { esp_wifi_set_promiscuous_rx_cb(None) };
+        unsafe {
+            esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, Some(on_wifi_event));
+            esp_wifi_set_promiscuous_rx_cb(None);
+        }
         set_sink(None);
     }
 }
@@ -213,6 +238,10 @@ impl Radio for EspRadio {
         buffer: &mut [u8],
         timeout_ms: u32,
     ) -> Result<Option<ReceivedFrame>, Self::Error> {
+        let failure = transmissions().unreported_failure.take();
+        if let Some(failure) = failure {
+            warn!("frame not acknowledged, sent for {:?}", failure.duration);
+        }
         let timeout = Duration::from_millis(timeout_ms.into());
         match self.queue.recv_timeout(timeout) {
             Ok(frame) => {
@@ -238,10 +267,14 @@ impl Radio for EspRadio {
 unsafe extern "C" fn on_sent(info: *const esp_80211_tx_info_t) {
     let mut transmissions = transmissions();
     if let Some(started) = transmissions.started {
-        transmissions.last = Some(Transmission {
+        let transmission = Transmission {
             acknowledged: (*info).tx_status == wifi_tx_status_t_WIFI_SEND_SUCCESS,
             duration: started.elapsed(),
-        });
+        };
+        transmissions.last = Some(transmission);
+        if !transmission.acknowledged {
+            transmissions.unreported_failure = Some(transmission);
+        }
     }
 }
 
