@@ -22,8 +22,8 @@ const PRIMARY_TIMEOUT_MS: u64 = 10_000;
 const ELECTION_STAGGER_MS: u64 = 2 * BEACON_INTERVAL_MS;
 /// Keeps the radio of the client active, but a primary server needs about 50 ms per message and
 /// might be busy with another one
-const TAKEOVER_DELAY_MS: u32 = 300;
-const TAKEOVER_STAGGER_MS: u32 = 100;
+const TAKEOVER_DELAY_MS: u64 = 300;
+const TAKEOVER_STAGGER_MS: u64 = 100;
 
 const SECONDARY: u8 = 0;
 const MAX_SENIORITY: u8 = 60;
@@ -126,9 +126,14 @@ impl Group {
         self.next_beacon_at
     }
 
-    /// How long to wait for the response of the primary server
-    pub fn takeover_delay_ms(&self, now: u64) -> u32 {
-        TAKEOVER_DELAY_MS + self.position(now) as u32 * TAKEOVER_STAGGER_MS
+    /// When to answer a request received now if no other server does
+    pub fn answer_at(&self, now: u64) -> u64 {
+        match self.role() {
+            Role::Primary => now,
+            Role::Secondary => {
+                now + TAKEOVER_DELAY_MS + self.position(now) as u64 * TAKEOVER_STAGGER_MS
+            }
+        }
     }
 
     /// Returns whether a beacon has to be sent now

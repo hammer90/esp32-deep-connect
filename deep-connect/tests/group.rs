@@ -20,6 +20,7 @@ const GROUP_KEY: Key = Key::new([9; 32]);
 /// Simulated time for one try of a client
 const PATIENCE_MS: u32 = 1_500;
 const SCAN_DWELL_MS: u32 = 200;
+const CLIENTS: [u8; 4] = [7, 8, 9, 10];
 
 fn address(server: u8) -> MacAddress {
     [2, 0, 0, 0, 1, server]
@@ -31,7 +32,8 @@ fn server_on(air: &Air, server: u8, channel: u8) -> TestServer {
         SoftwareAes,
         TestRandom,
         NETWORK,
-        vec![Peer::new(7, KEY)],
+        CLIENTS.map(|client| Peer::new(client, KEY)).into(),
+        request_buffers(CLIENTS.len()),
     )
     .with_group(GROUP_KEY)
 }
@@ -52,16 +54,29 @@ fn wait_simulated(seconds: u64) {
     sleep(Duration::from_secs(seconds) / SPEED);
 }
 
+fn simulated_ms(duration: u64) -> Duration {
+    Duration::from_millis(duration) / SPEED
+}
+
 /// A primary server which knows the other ones already
 fn start_group(
     air: &Air,
     secondaries: impl IntoIterator<Item = u8>,
 ) -> (EchoServer, Vec<EchoServer>) {
-    let primary = start(air, 1);
+    start_slow_group(air, secondaries, Duration::ZERO, Duration::ZERO)
+}
+
+fn start_slow_group(
+    air: &Air,
+    secondaries: impl IntoIterator<Item = u8>,
+    primary_time: Duration,
+    secondary_time: Duration,
+) -> (EchoServer, Vec<EchoServer>) {
+    let primary = EchoServer::spawn_slow(server_on(air, 1, CHANNEL), primary_time);
     wait_until("no primary server", || primary.is_primary());
     let secondaries = secondaries
         .into_iter()
-        .map(|server| start(air, server))
+        .map(|server| EchoServer::spawn_slow(server_on(air, server, CHANNEL), secondary_time))
         .collect();
     wait_simulated(5);
     (primary, secondaries)
@@ -73,16 +88,60 @@ fn exchange(client: &mut TestClient, request: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn connect(air: &Air, state: &ClientState) {
-    let mut client = wake_up(air, state);
+    connect_client(&mut wake_up(air, state));
+}
+
+fn connect_client(client: &mut TestClient) {
     assert_eq!(client.scan(SCAN_DWELL_MS), Ok(Some(CHANNEL)));
-    assert_eq!(exchange(&mut client, b"first"), Some(b"tsrif".to_vec()));
+    assert_eq!(exchange(client, b"first"), Some(b"tsrif".to_vec()));
+}
+
+fn connected_clients<'s>(
+    air: &Air,
+    states: &'s [ClientState; CLIENTS.len()],
+) -> Vec<TestClient<'s>> {
+    let mut clients: Vec<_> = CLIENTS
+        .into_iter()
+        .zip(states)
+        .map(|(client, state)| wake_up_as(client, address_of_client(client), air, state))
+        .collect();
+    clients.iter_mut().for_each(connect_client);
+    wait_simulated(2);
+    clients
+}
+
+fn address_of_client(client: u8) -> MacAddress {
+    [2, 0, 0, 0, 2, client]
+}
+
+fn send_together(clients: &mut [TestClient]) -> Vec<Vec<u8>> {
+    let requests: Vec<_> = CLIENTS.map(|client| vec![client, 0]).into();
+    for (client, request) in clients.iter_mut().zip(&requests) {
+        client.send(request).unwrap();
+    }
+    requests
+}
+
+fn assert_all_answered(clients: &mut [TestClient], requests: &[Vec<u8>]) {
+    for (client, request) in clients.iter_mut().zip(requests) {
+        let response = receive_within(client, request, PATIENCE_MS);
+        assert_eq!(response, Some(vec![request[1], request[0]]));
+    }
 }
 
 fn frames_to_client(air: &Air) -> usize {
+    frames_to(air, CLIENT)
+}
+
+fn frames_to(air: &Air, client: MacAddress) -> usize {
     air.log()
         .iter()
-        .filter(|frame| frame.data[4..10] == CLIENT)
+        .filter(|frame| frame.data[4..10] == client)
         .count()
+}
+
+fn frames_to_each_client(air: &Air) -> [usize; CLIENTS.len()] {
+    CLIENTS.map(|client| frames_to(air, address_of_client(client)))
 }
 
 #[test]
@@ -193,6 +252,95 @@ fn crash_is_not_noticed_by_a_connected_client() {
 }
 
 #[test]
+fn crash_is_not_noticed_by_clients_sending_together() {
+    let air = Air::accelerated(SPEED);
+    let (primary, secondaries) = start_group(&air, [2, 3]);
+    let states = [const { ClientState::uninited() }; CLIENTS.len()];
+    let mut clients = connected_clients(&air, &states);
+    primary.stop();
+    let frames_before = frames_to_each_client(&air);
+
+    let requests = send_together(&mut clients);
+
+    assert_all_answered(&mut clients, &requests);
+    wait_simulated(1);
+    assert_eq!(
+        frames_to_each_client(&air),
+        frames_before.map(|count| count + 1)
+    );
+    for secondary in secondaries {
+        assert!(secondary.stop().ends_with(&requests));
+    }
+}
+
+/// The last client waits longer than a secondary server would do for a single request
+#[test]
+fn slow_primary_answers_clients_sending_together_alone() {
+    let air = Air::accelerated(SPEED);
+    let (primary, secondaries) = start_slow_group(&air, [2, 3], simulated_ms(150), Duration::ZERO);
+    let states = [const { ClientState::uninited() }; CLIENTS.len()];
+    let mut clients = connected_clients(&air, &states);
+    let frames_before = frames_to_each_client(&air);
+
+    let requests = send_together(&mut clients);
+
+    assert_all_answered(&mut clients, &requests);
+    wait_simulated(1);
+    assert_eq!(
+        frames_to_each_client(&air),
+        frames_before.map(|count| count + 1)
+    );
+    for server in secondaries.into_iter().chain([primary]) {
+        assert!(server.stop().ends_with(&requests));
+    }
+}
+
+#[test]
+fn slow_secondary_notices_the_responses_of_the_primary() {
+    let air = Air::accelerated(SPEED);
+    let (_primary, secondaries) = start_slow_group(&air, [2], Duration::ZERO, simulated_ms(400));
+    let states = [const { ClientState::uninited() }; CLIENTS.len()];
+    let mut clients = connected_clients(&air, &states);
+    let frames_before = frames_to_each_client(&air);
+
+    let requests = send_together(&mut clients);
+
+    assert_all_answered(&mut clients, &requests);
+    wait_until("requests are lost", || {
+        secondaries[0].requests().ends_with(&requests)
+    });
+    wait_simulated(1);
+    assert_eq!(
+        frames_to_each_client(&air),
+        frames_before.map(|count| count + 1)
+    );
+}
+
+#[test]
+fn secondary_loses_no_request_of_a_burst() {
+    const BURST: u8 = 20;
+
+    let air = Air::accelerated(SPEED);
+    let mute = EchoServer::spawn_mute(server_on(&air, 1, CHANNEL));
+    wait_until("no primary server", || mute.is_primary());
+    let secondary = start(&air, 2);
+    wait_simulated(5);
+    let state = ClientState::uninited();
+    connect(&air, &state);
+    let mut client = wake_up(&air, &state);
+
+    for request in 0..BURST {
+        client.send(&[request]).unwrap();
+    }
+
+    wait_until("requests are lost", || {
+        secondary.requests().len() > usize::from(BURST)
+    });
+    let burst: Vec<_> = (0..BURST).map(|request| vec![request]).collect();
+    assert_eq!(secondary.stop()[1..], burst);
+}
+
+#[test]
 fn secondary_becomes_primary_after_a_crash() {
     let air = Air::accelerated(SPEED);
     let (primary, secondaries) = start_group(&air, [2, 3]);
@@ -280,6 +428,7 @@ fn servers_with_another_key_are_ignored() {
         TestRandom,
         NETWORK,
         vec![],
+        request_buffers(1),
     )
     .with_group(Key::new([8; 32]));
     let foreign = EchoServer::spawn(foreign);

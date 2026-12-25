@@ -2,6 +2,7 @@ use crate::{
     frame::{Context, Direction, Kind, MessageHeader, ReceiveFilter, BROADCAST},
     group::{Group, MAX_BEACON_LEN, SERVERS},
     peer::Freshness,
+    pending::{PendingRequests, RequestBuffer},
     sequence::{Challenge, Sequence, Session, NO_CHALLENGE},
     transport::{Incoming, Outgoing, Transport},
     BlockCipher, Error, Key, MacAddress, NetworkId, Peer, Radio, Random, Role,
@@ -10,10 +11,10 @@ use crate::{
 /// Needed to answer a request, can only be used once
 #[derive(Debug)]
 pub struct ReplyTo {
-    client: u8,
-    address: MacAddress,
-    session: Session,
-    counter: u32,
+    pub(crate) client: u8,
+    pub(crate) address: MacAddress,
+    pub(crate) session: Session,
+    pub(crate) counter: u32,
 }
 
 impl ReplyTo {
@@ -24,12 +25,6 @@ impl ReplyTo {
             session: incoming.header.sequence.session,
             counter: incoming.header.sequence.counter,
         }
-    }
-
-    fn is_settled_by(&self, incoming: &Incoming) -> bool {
-        incoming.message.kind == Kind::Response
-            && incoming.header.client == self.client
-            && incoming.message.answered_counter() == self.counter
     }
 }
 
@@ -45,31 +40,38 @@ pub struct Request {
 /// Receives the requests of all `peers`.
 ///
 /// Several servers with the same peers have to form a group, see [`Server::with_group`].
-pub struct Server<R, C, G, P> {
+pub struct Server<R, C, G, P, Q> {
     transport: Transport<R, C, G>,
     network: NetworkId,
     peers: P,
     sequence: Sequence,
     group: Option<Group>,
-    /// A fresh request which is still in the buffer of `transport`
-    postponed: Option<Incoming>,
+    pending: PendingRequests<Q>,
 }
 
-impl<R, C, G, P> Server<R, C, G, P>
+impl<R, C, G, P, Q> Server<R, C, G, P, Q>
 where
     R: Radio,
     C: BlockCipher,
     G: Random,
     P: AsMut<[Peer]>,
+    Q: AsMut<[RequestBuffer]>,
 {
-    pub fn new(radio: R, cipher: C, random: G, network: NetworkId, peers: P) -> Self {
+    /// `buffers` keep the requests received by a secondary server of a group while it waits for the
+    /// responses of the primary one, so one per client is recommended. If all of them are in use,
+    /// the oldest request is returned early. A single buffer is sufficient without a group.
+    ///
+    /// # Panics
+    ///
+    /// Without any buffer
+    pub fn new(radio: R, cipher: C, random: G, network: NetworkId, peers: P, buffers: Q) -> Self {
         Self {
             transport: Transport::new(radio, cipher, random),
             network,
             peers,
             sequence: Sequence::uninited(),
             group: None,
-            postponed: None,
+            pending: PendingRequests::new(buffers),
         }
     }
 
@@ -101,68 +103,65 @@ where
         timeout_ms: u32,
     ) -> Result<Option<Request>, Error<R::Error>> {
         let deadline = self.transport.deadline(timeout_ms);
-        while let Some(incoming) = self.next_request(deadline)? {
-            let payload = self.transport.payload(&incoming);
-            let len = payload.len();
-            let Some(target) = request.get_mut(..len) else {
+        loop {
+            self.attend_group()?;
+            if let Some(settled) = self.pending.take_settled(request) {
+                return Ok(Some(settled));
+            }
+            let next_result_at = self.pending.next_answer_at().unwrap_or(deadline);
+            let next_beacon_at = self.group.as_ref().map(Group::next_beacon_at);
+            let wait_until =
+                next_beacon_at.map_or(next_result_at, |beacon| beacon.min(next_result_at));
+            if let Some(incoming) = self.next_frame(wait_until)? {
+                if let Some(oldest) = self.handle(&incoming, request)? {
+                    return Ok(Some(oldest));
+                }
                 continue;
-            };
-            target.copy_from_slice(payload);
-            let reply_to = ReplyTo::new(&incoming);
-            let is_left_to_others =
-                self.role() == Role::Secondary && self.is_left_to_others(&reply_to)?;
-            return Ok(Some(Request {
-                client: incoming.header.client,
-                len,
-                rssi: incoming.rssi,
-                reply_to: (!is_left_to_others).then_some(reply_to),
-            }));
+            }
+            let now = self.transport.radio.now_ms();
+            if let Some(unanswered) = self.pending.take_unanswered(now, request) {
+                return Ok(Some(unanswered));
+            }
+            if now >= deadline && self.pending.is_empty() {
+                return Ok(None);
+            }
         }
-        Ok(None)
     }
 
     pub fn respond(&mut self, reply_to: ReplyTo, response: &[u8]) -> Result<(), Error<R::Error>> {
         self.transmit(&reply_to, Kind::Response, response)
     }
 
-    fn next_request(&mut self, deadline: u64) -> Result<Option<Incoming>, Error<R::Error>> {
-        if let Some(incoming) = self.postponed.take() {
-            return Ok(Some(incoming));
-        }
-        loop {
-            self.attend_group()?;
-            let next_beacon_at = self.group.as_ref().map(Group::next_beacon_at);
-            let wait_until = next_beacon_at.map_or(deadline, |beacon| beacon.min(deadline));
-            match self.next_frame(wait_until)? {
-                Some(incoming) => {
-                    if self.is_fresh_request(&incoming)? {
-                        return Ok(Some(incoming));
-                    }
-                }
-                None if self.transport.radio.now_ms() >= deadline => return Ok(None),
-                None => {}
+    /// Returns another request if it had to make room for this one
+    fn handle(
+        &mut self,
+        incoming: &Incoming,
+        request: &mut [u8],
+    ) -> Result<Option<Request>, Error<R::Error>> {
+        let now = self.transport.radio.now_ms();
+        let answer_at = self
+            .group
+            .as_ref()
+            .map_or(now, |group| group.answer_at(now));
+        if incoming.direction == Direction::ToClient {
+            if incoming.message.kind == Kind::Response {
+                let counter = incoming.message.answered_counter();
+                self.pending
+                    .settle(incoming.header.client, counter, answer_at);
             }
+            return Ok(None);
         }
-    }
-
-    /// Waits for the response of the primary server
-    fn is_left_to_others(&mut self, reply_to: &ReplyTo) -> Result<bool, Error<R::Error>> {
-        let Some(group) = &self.group else {
-            return Ok(false);
-        };
-        let delay_ms = group.takeover_delay_ms(self.transport.radio.now_ms());
-        let deadline = self.transport.deadline(delay_ms);
-        while let Some(incoming) = self.next_frame(deadline)? {
-            if reply_to.is_settled_by(&incoming) {
-                return Ok(true);
-            }
-            if self.is_fresh_request(&incoming)? {
-                // receiving both requests is more important than answering this one
-                self.postponed = Some(incoming);
-                return Ok(true);
-            }
+        if !self.is_fresh_request(incoming)? {
+            return Ok(None);
         }
-        Ok(false)
+        let oldest = self.pending.make_room(now, request);
+        self.pending.push(
+            ReplyTo::new(incoming),
+            self.transport.payload(incoming),
+            incoming.rssi,
+            answer_at,
+        );
+        Ok(oldest)
     }
 
     /// Returns the next frame of a client or of another server to a client
@@ -202,9 +201,6 @@ where
 
     /// Answers everything besides fresh requests on its own
     fn is_fresh_request(&mut self, incoming: &Incoming) -> Result<bool, Error<R::Error>> {
-        if incoming.direction != Direction::ToServer {
-            return Ok(false);
-        }
         let role = self.role();
         let Some(peer) = find_peer(self.peers.as_mut(), incoming.header.client) else {
             return Ok(false);
@@ -259,7 +255,6 @@ where
             direction: Direction::ToClient,
             client_session: reply_to.session,
         };
-        self.postponed = None;
         self.sequence = self.sequence.next(&mut self.transport.random);
         self.transport.send(&context, self.sequence, &outgoing)
     }
@@ -300,7 +295,6 @@ where
             message: MessageHeader::answer_to(Kind::Beacon, 0),
             payload: beacon,
         };
-        self.postponed = None;
         self.sequence = self.sequence.next(&mut self.transport.random);
         self.transport
             .send(&group.context(), self.sequence, &outgoing)

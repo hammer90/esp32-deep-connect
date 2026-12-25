@@ -17,6 +17,7 @@ mod frame;
 mod group;
 mod hal;
 mod peer;
+mod pending;
 mod sequence;
 mod server;
 #[cfg(feature = "simulation")]
@@ -30,6 +31,7 @@ pub use frame::{ReceiveFilter, MAX_FRAME_LEN, MAX_PAYLOAD_LEN};
 pub use group::{Role, MAX_SERVERS};
 pub use hal::{Block, BlockCipher, MacAddress, Radio, Random, ReceivedFrame};
 pub use peer::Peer;
+pub use pending::RequestBuffer;
 pub use server::{ReplyTo, Request, Server};
 pub use state::ClientState;
 pub use transport::Error;

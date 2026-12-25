@@ -3,7 +3,7 @@
 Encrypted request/response messages over raw wifi frames, made for battery powered ESP32 clients which wake up from deep sleep, send a message and wait for the answer.
 There is no scan, authentication, association or DHCP on each wake up, just one frame in each direction on the last known channel.
 
-- `deep-connect`: the protocol, `no_std` and without any dependency to the hardware
+- `deep-connect`: the protocol, `no_std`, without dynamic memory allocation or any dependency to the hardware
 - `esp32-deep-connect`: raw frames, AES accelerator and random numbers of the ESP32 based on [esp-idf-sys](https://crates.io/crates/esp-idf-sys)
 
 ## Usage
@@ -17,7 +17,9 @@ static STATE: ClientState = ClientState::uninited();
 
 let filter = ReceiveFilter { network, client: Some(id) };
 let credentials = Credentials { network, client: id, key };
-let mut client = EspClient::new(EspRadio::start(filter)?, EspAes::default(), EspRandom, credentials, &STATE);
+let frame_buffers = (0..4).map(|_| FrameBuffer::new()).collect();
+let radio = EspRadio::start(filter, frame_buffers)?;
+let mut client = EspClient::new(radio, EspAes::default(), EspRandom, credentials, &STATE);
 
 if !client.is_channel_known() {
     client.scan(60)?;
@@ -32,7 +34,10 @@ if client.receive(&request, &mut response, 1_000)?.is_none() {
 // server, wifi started with an enabled station interface (also next to an access point)
 let filter = ReceiveFilter { network, client: None };
 let peers = vec![Peer::new(id, key)];
-let mut server = EspServer::new(EspRadio::start(filter)?, EspAes::default(), EspRandom, network, peers);
+let frame_buffers = (0..8).map(|_| FrameBuffer::new()).collect();
+let request_buffers = vec![RequestBuffer::new()];
+let radio = EspRadio::start(filter, frame_buffers)?;
+let mut server = EspServer::new(radio, EspAes::default(), EspRandom, network, peers, request_buffers);
 
 if let Some(request) = server.receive(&mut buffer, 500)? {
     // always present as long as there is a single server
@@ -45,6 +50,8 @@ if let Some(request) = server.receive(&mut buffer, 500)? {
 - [Several servers](#multiple-servers) can share the same clients.
 - A message has to fit into a single frame (`MAX_PAYLOAD_LEN`, 1439 bytes), it is never split.
 - `scan` tries all channels and is never started by the library itself.
+- Clients may send at the same time, e.g. while the server is still busy with another request. Nobody calls `Radio::receive` then, so each implementation of `Radio` has to queue the frames received in the meantime. `EspRadio` keeps them in the `FrameBuffer`s passed to `start`, and each repetition by the hardware needs one as well.
+- All memory for received messages is passed in at the start (about 1.5 kB per `FrameBuffer` and `RequestBuffer`), nothing is allocated per message.
 - The feature `simulation` of `deep-connect` offers an in-memory radio and a software AES for tests.
 
 ## Frames
@@ -166,7 +173,9 @@ A client does not listen for beacons instead of sending a `Hello`, because it wo
 Up to 8 servers can share the same clients. They need the same `NetworkId`, the same peers, the same channel (e.g. because all of them are connected to the same router) and a common key, which is not known by the clients:
 
 ```rust
-let mut server = EspServer::new(radio, EspAes::default(), EspRandom, network, peers)
+// one per client, see below
+let request_buffers = peers.iter().map(|_| RequestBuffer::new()).collect();
+let mut server = EspServer::new(radio, EspAes::default(), EspRandom, network, peers, request_buffers)
     .with_group(group_key);
 
 if let Some(request) = server.receive(&mut buffer, 500)? {
@@ -199,7 +208,8 @@ There is no transfer of missed requests: what a server did not receive on its ow
 - A restarted server therefore stays a secondary one if another one took over in the meantime.
 - Two primary servers are possible for a while, e.g. if they were on different channels. As soon as they hear each other the one with the shorter time in this role (counted up to 60 s) gives way, the address only decides a draw. Both answer the clients in the meantime.
 - A secondary server waits for the response of the primary one before it returns a request. If there is none within 300 ms (100 ms more for each server with a lower address) it returns the request with a `reply_to`, so clients are answered in the first seconds after a crash too. This needs a known session: scans and challenges are left to the primary server.
-- If another request arrives in the meantime, the first one is returned without a `reply_to`, receiving both is more important.
+- Requests of several clients wait side by side, each one with its own time limit. As the primary server answers one after the other, each of its responses restarts the limit of the remaining ones.
+- Each waiting request occupies one of the `RequestBuffer`s passed to `Server::new`, so one per client is recommended. If all of them are in use, the oldest request is returned without a `reply_to`, receiving another one is more important.
 
 `receive` has to be called regularly, a primary server which is blocked for more than 10 s is replaced.
 
@@ -209,4 +219,4 @@ There is no transfer of missed requests: what a server did not receive on its ow
 cd deep-connect && cargo test
 ```
 
-The ESP32 part is only tested by the compiler so far, not on real hardware.
+The ESP32 part has no automated tests. It is in use with a single server, a group of servers is only tested in the simulation so far.

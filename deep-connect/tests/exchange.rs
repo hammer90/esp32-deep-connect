@@ -23,6 +23,7 @@ impl EchoServer {
             TestRandom,
             NETWORK,
             vec![Peer::new(6, Key::new([6; 32])), Peer::new(7, key)],
+            request_buffers(1),
         ))
     }
 }

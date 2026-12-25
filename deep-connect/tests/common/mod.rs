@@ -6,12 +6,13 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use deep_connect::{
     simulation::{Air, AirFrame, SimulatedRadio, SoftwareAes, TestRandom, RSSI},
-    Client, ClientState, Credentials, Key, MacAddress, NetworkId, Peer, Role, Server,
-    MAX_PAYLOAD_LEN,
+    Client, ClientState, Credentials, Key, MacAddress, NetworkId, Peer, RequestBuffer, Role,
+    Server, MAX_PAYLOAD_LEN,
 };
 
 pub const NETWORK: NetworkId = NetworkId::from_name("test");
@@ -21,7 +22,12 @@ pub const TIMEOUT_MS: u32 = 300;
 pub const DWELL_MS: u32 = 30;
 
 pub type TestClient<'s> = Client<'s, SimulatedRadio, SoftwareAes, TestRandom>;
-pub type TestServer = Server<SimulatedRadio, SoftwareAes, TestRandom, Vec<Peer>>;
+pub type TestServer =
+    Server<SimulatedRadio, SoftwareAes, TestRandom, Vec<Peer>, Vec<RequestBuffer>>;
+
+pub fn request_buffers(count: usize) -> Vec<RequestBuffer> {
+    (0..count).map(|_| RequestBuffer::new()).collect()
+}
 
 /// Answers each request with the same bytes in reverse order
 pub struct EchoServer {
@@ -33,15 +39,20 @@ pub struct EchoServer {
 
 impl EchoServer {
     pub fn spawn(server: TestServer) -> Self {
-        Self::spawn_with(server, true)
+        Self::spawn_with(server, true, Duration::ZERO)
+    }
+
+    /// Needs some time for each request before it is answered
+    pub fn spawn_slow(server: TestServer, processing_time: Duration) -> Self {
+        Self::spawn_with(server, true, processing_time)
     }
 
     /// Receives requests, but never answers them
     pub fn spawn_mute(server: TestServer) -> Self {
-        Self::spawn_with(server, false)
+        Self::spawn_with(server, false, Duration::ZERO)
     }
 
-    fn spawn_with(mut server: TestServer, answers: bool) -> Self {
+    fn spawn_with(mut server: TestServer, answers: bool, processing_time: Duration) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let is_primary = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(Mutex::new(vec![]));
@@ -54,10 +65,10 @@ impl EchoServer {
                 let Some(request) = request else {
                     continue;
                 };
-                assert_eq!(request.client, 7);
                 assert_eq!(request.rssi, RSSI);
                 let mut data = buffer[..request.len].to_vec();
                 received.lock().unwrap().push(data.clone());
+                thread::sleep(processing_time);
                 if let Some(reply_to) = request.reply_to.filter(|_| answers) {
                     data.reverse();
                     server.respond(reply_to, &data).unwrap();
@@ -95,13 +106,22 @@ impl Drop for EchoServer {
 }
 
 pub fn wake_up<'s>(air: &Air, state: &'s ClientState) -> TestClient<'s> {
+    wake_up_as(7, CLIENT, air, state)
+}
+
+pub fn wake_up_as<'s>(
+    client: u8,
+    address: MacAddress,
+    air: &Air,
+    state: &'s ClientState,
+) -> TestClient<'s> {
     let credentials = Credentials {
         network: NETWORK,
-        client: 7,
+        client,
         key: KEY,
     };
     Client::new(
-        air.radio(CLIENT, 1),
+        air.radio(address, 1),
         SoftwareAes,
         TestRandom,
         credentials,

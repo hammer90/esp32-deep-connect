@@ -23,6 +23,10 @@ pub trait Radio {
 
     /// Returns `None` if there was no frame within the timeout. With a timeout of 0 only an already
     /// received frame is returned. Frames refused by a [`ReceiveFilter`](crate::ReceiveFilter) may be dropped.
+    ///
+    /// All other frames received between two calls have to be queued by the implementation: several
+    /// clients may send at the same time while the application is still busy with a request, and
+    /// nobody else listens then.
     fn receive(
         &mut self,
         buffer: &mut [u8],
