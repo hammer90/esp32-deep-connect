@@ -3,7 +3,7 @@ use std::{
     slice,
     sync::{
         mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
-        Mutex, PoisonError,
+        Mutex, MutexGuard, PoisonError,
     },
     thread::sleep,
     time::{Duration, Instant},
@@ -11,12 +11,14 @@ use std::{
 
 use deep_connect::{MacAddress, Radio, ReceiveFilter, ReceivedFrame};
 use esp_idf_sys::{
-    esp, esp_wifi_80211_tx, esp_wifi_get_channel, esp_wifi_get_mac, esp_wifi_set_channel,
-    esp_wifi_set_promiscuous, esp_wifi_set_promiscuous_filter, esp_wifi_set_promiscuous_rx_cb,
-    esp_wifi_set_ps, wifi_interface_t_WIFI_IF_STA, wifi_promiscuous_filter_t,
-    wifi_promiscuous_pkt_t, wifi_promiscuous_pkt_type_t, wifi_promiscuous_pkt_type_t_WIFI_PKT_DATA,
-    wifi_ps_type_t_WIFI_PS_NONE, wifi_second_chan_t_WIFI_SECOND_CHAN_NONE, EspError,
-    ESP_ERR_INVALID_STATE, ESP_ERR_NO_MEM, WIFI_PROMIS_FILTER_MASK_DATA,
+    esp, esp_80211_tx_info_t, esp_wifi_80211_tx, esp_wifi_get_channel, esp_wifi_get_mac,
+    esp_wifi_register_80211_tx_cb, esp_wifi_set_channel, esp_wifi_set_promiscuous,
+    esp_wifi_set_promiscuous_filter, esp_wifi_set_promiscuous_rx_cb, esp_wifi_set_ps,
+    wifi_interface_t_WIFI_IF_STA, wifi_promiscuous_filter_t, wifi_promiscuous_pkt_t,
+    wifi_promiscuous_pkt_type_t, wifi_promiscuous_pkt_type_t_WIFI_PKT_DATA,
+    wifi_ps_type_t_WIFI_PS_NONE, wifi_second_chan_t_WIFI_SECOND_CHAN_NONE,
+    wifi_tx_status_t_WIFI_SEND_SUCCESS, EspError, ESP_ERR_INVALID_STATE, ESP_ERR_NO_MEM,
+    WIFI_PROMIS_FILTER_MASK_DATA,
 };
 use log::warn;
 
@@ -39,6 +41,36 @@ static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
 fn set_sink(sink: Option<Sink>) {
     *SINK.lock().unwrap_or_else(PoisonError::into_inner) = sink;
+}
+
+/// How the wifi hardware finished a frame
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct Transmission {
+    /// Always set for a broadcast
+    pub acknowledged: bool,
+    /// Includes all repetitions by the hardware
+    pub duration: Duration,
+}
+
+struct TransmissionLog {
+    started: Option<Instant>,
+    last: Option<Transmission>,
+}
+
+/// The callback of the wifi driver has no context argument
+static TRANSMISSIONS: Mutex<TransmissionLog> = Mutex::new(TransmissionLog {
+    started: None,
+    last: None,
+});
+
+fn transmissions() -> MutexGuard<'static, TransmissionLog> {
+    TRANSMISSIONS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The last finished frame, also available after [`EspRadio`] is dropped, because the hardware
+/// might still repeat a frame at this time.
+pub fn last_transmission() -> Option<Transmission> {
+    transmissions().last
 }
 
 /// Sends and receives raw frames next to the regular usage of the station and access point
@@ -84,6 +116,7 @@ impl EspRadio {
             esp!(esp_wifi_set_ps(wifi_ps_type_t_WIFI_PS_NONE))?;
             esp!(esp_wifi_set_promiscuous_filter(&data_frames))?;
             esp!(esp_wifi_set_promiscuous_rx_cb(Some(on_frame)))?;
+            esp!(esp_wifi_register_80211_tx_cb(Some(on_sent)))?;
         }
         resume_receiving()?;
         Ok(radio)
@@ -129,6 +162,7 @@ impl Radio for EspRadio {
 
         let mut result = Ok(());
         for _ in 0..SEND_TRIES {
+            transmissions().started = Some(Instant::now());
             result = esp!(unsafe {
                 esp_wifi_80211_tx(
                     wifi_interface_t_WIFI_IF_STA,
@@ -169,6 +203,16 @@ impl Radio for EspRadio {
 
     fn now_ms(&self) -> u64 {
         self.start.elapsed().as_millis() as u64
+    }
+}
+
+unsafe extern "C" fn on_sent(info: *const esp_80211_tx_info_t) {
+    let mut transmissions = transmissions();
+    if let Some(started) = transmissions.started {
+        transmissions.last = Some(Transmission {
+            acknowledged: (*info).tx_status == wifi_tx_status_t_WIFI_SEND_SUCCESS,
+            duration: started.elapsed(),
+        });
     }
 }
 
