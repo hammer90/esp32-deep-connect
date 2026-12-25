@@ -29,6 +29,8 @@ pub(crate) struct ReceivedFrame {
     pub rssi: i8,
 }
 
+// `data` is accessed by its index, because calls of `Zip::next` are not inlined for Xtensa with
+// `opt-level = "z"`, which takes about 60 instead of 7 instructions per byte.
 /// Memory for a single received frame of any length, see [`FrameQueue::new`]
 pub struct FrameBuffer {
     is_queued: AtomicBool,
@@ -55,17 +57,13 @@ impl FrameBuffer {
     /// Also true for a frame which has been taken out of the queue already
     fn is_repeated_by(&self, frame: &[u8]) -> bool {
         self.len.load(Ordering::Relaxed) == frame.len()
-            && self
-                .data
-                .iter()
-                .zip(frame)
-                .skip(UNCHANGED_BY_REPETITION)
-                .all(|(known, byte)| known.load(Ordering::Relaxed) == *byte)
+            && (UNCHANGED_BY_REPETITION..frame.len())
+                .all(|index| self.data[index].load(Ordering::Relaxed) == frame[index])
     }
 
     fn write(&self, frame: &[u8], rssi: i8) {
-        for (target, byte) in self.data.iter().zip(frame) {
-            target.store(*byte, Ordering::Relaxed);
+        for (index, byte) in frame.iter().enumerate() {
+            self.data[index].store(*byte, Ordering::Relaxed);
         }
         self.len.store(frame.len(), Ordering::Relaxed);
         self.rssi.store(rssi, Ordering::Relaxed);
@@ -80,8 +78,8 @@ impl FrameBuffer {
             len: self.len.load(Ordering::Relaxed),
             rssi: self.rssi.load(Ordering::Relaxed),
         };
-        for (target, byte) in target.iter_mut().zip(&self.data).take(received.len) {
-            *target = byte.load(Ordering::Relaxed);
+        for (index, byte) in target[..received.len].iter_mut().enumerate() {
+            *byte = self.data[index].load(Ordering::Relaxed);
         }
         self.is_queued.store(false, Ordering::Release);
         Some(received)

@@ -103,10 +103,10 @@ fn block_with_nonce(flags: u8, nonce: &Nonce, trailer: u16) -> Block {
     block
 }
 
+/// Limited to the shorter one of both slices
 fn xor(target: &mut [u8], source: &[u8]) {
-    for (target, source) in target.iter_mut().zip(source) {
-        *target ^= source;
-    }
+    // `Zip::next` is not inlined for Xtensa with `opt-level = "z"`
+    (0..target.len().min(source.len())).for_each(|index| target[index] ^= source[index]);
 }
 
 #[cfg(test)]
