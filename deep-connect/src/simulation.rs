@@ -13,8 +13,8 @@ use aes::{
 };
 
 use crate::{
-    frame::SEQUENCE_CONTROL, Block, BlockCipher, Delivery, FrameBuffer, FrameQueue, Key,
-    MacAddress, Radio, Random,
+    frame::SEQUENCE_CONTROL, Block, BlockCipher, FrameBuffer, FrameQueue, Key, MacAddress, Radio,
+    Random,
 };
 
 pub const RSSI: i8 = -42;
@@ -38,7 +38,6 @@ struct Station {
     address: MacAddress,
     channel: u8,
     frames: Option<&'static FrameQueue>,
-    is_frame_queued: bool,
 }
 
 #[derive(Default)]
@@ -78,7 +77,6 @@ impl Air {
             address,
             channel,
             frames: None,
-            is_frame_queued: false,
         });
         SimulatedRadio {
             station: state.stations.len() - 1,
@@ -147,12 +145,12 @@ impl Air {
     }
 
     fn deliver(&self, state: &mut AirState, channel: u8, sender: Option<usize>, data: &[u8]) {
-        for (index, station) in state.stations.iter_mut().enumerate() {
+        for (index, station) in state.stations.iter().enumerate() {
             let Some(frames) = station.frames else {
                 continue;
             };
             if station.channel == channel && Some(index) != sender {
-                station.is_frame_queued |= frames.push_if_matching(data, RSSI) == Delivery::Queued;
+                frames.push_if_matching(data, RSSI);
             }
         }
         self.inner.1.notify_all();
@@ -191,18 +189,14 @@ impl Radio for SimulatedRadio {
         self.air.state().stations[self.station].frames = Some(frames);
     }
 
-    fn wait(&mut self, timeout_ms: u32) -> Result<(), Self::Error> {
-        let (mut state, _) = self
+    fn wait(&mut self, frames: &FrameQueue, timeout_ms: u32) -> Result<(), Self::Error> {
+        let timeout = Duration::from_millis(timeout_ms.into()) / self.air.speed;
+        let _ = self
             .air
             .inner
             .1
-            .wait_timeout_while(
-                self.air.state(),
-                Duration::from_millis(timeout_ms.into()) / self.air.speed,
-                |state| !state.stations[self.station].is_frame_queued,
-            )
+            .wait_timeout_while(self.air.state(), timeout, |_| frames.is_empty())
             .unwrap();
-        state.stations[self.station].is_frame_queued = false;
         Ok(())
     }
 

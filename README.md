@@ -61,10 +61,26 @@ thread of the wifi driver             | thread calling receive
 callback -> on_frame -> FrameQueue ---|--> decrypt, check -> RequestBuffer -> application
 ```
 
-- `FrameQueue` with its `FrameBuffer`s keeps the frames arriving while nobody calls `receive`, e.g. because several clients send while the server is busy with another request. The wifi driver knows only a global callback, which passes each frame to `deep_connect::on_frame` and from there to the client or server created last.
+- `FrameQueue` with its `FrameBuffer`s keeps the frames arriving while nobody calls `receive`, e.g. because several clients send while the server is busy with another request. The wifi driver knows only a global callback, which passes each frame to `deep_connect::on_frame` and from there to the client or server it belongs to, see [below](#several-instances-on-one-device).
 - `on_frame` never blocks and decrypts nothing. It only drops the frames of others and exact repetitions by the hardware of the sender, so a buffer is needed per message and not per transmission. `EspRadio` logs a warning if frames got lost because all buffers were in use.
 - `RequestBuffer`s keep the authentic requests while a [secondary server](#roles) waits for the response of the primary one. A single one is sufficient without a group.
-- Another driver has to implement `Radio`: call `on_frame` for each received frame and wake up `Radio::wait` if it returns `Delivery::Queued`.
+- Another driver has to implement `Radio`: call `on_frame` for each received frame and wake up all threads in `Radio::wait` if it returns `Delivery::Queued`.
+
+### Several instances on one device
+
+Clients and servers can exist side by side, e.g. a second server for bulky messages, which must not delay the requests of the main one:
+
+```rust
+static BULK_FRAME_BUFFERS: [FrameBuffer; 2] = [const { FrameBuffer::new() }; 2];
+static BULK_FRAMES: FrameQueue = FrameQueue::new(&BULK_FRAME_BUFFERS);
+
+// in a thread of its own, also while another server is receiving
+let mut server = EspServer::new(EspRadio::start()?, EspAes::default(), EspRandom, network.derived(id), peers, request_buffers, &BULK_FRAMES);
+```
+
+- Each one needs its own `FrameQueue` and `EspRadio`. `on_frame` splits the frames by `NetworkId` and client id, so they have to differ in at least one of them.
+- `NetworkId::derived` gives both sides another network by agreeing on 16 bits. Clients can use it with the same key and the same `ClientState`: they already know channel and address of the server, so there is no scan, but a new server asks for a [challenge](#challenge) first.
+- All of them share a single radio: a client which scans or uses another channel interrupts the others, and the options of `EspRadio` concern the whole device.
 
 ## Frames
 
@@ -231,4 +247,4 @@ There is no transfer of missed requests: what a server did not receive on its ow
 cd deep-connect && cargo test
 ```
 
-The ESP32 part has no automated tests. It is in use with a single server, a group of servers is only tested in the simulation so far.
+The ESP32 part has no automated tests. It is in use with a single server, a group of servers and several instances on one device are only tested in the simulation so far.

@@ -131,7 +131,8 @@ impl<R: Radio, C: BlockCipher, G: Random> Transport<R, C, G> {
                 if remaining == 0 {
                     return Ok(None);
                 }
-                self.radio.wait(remaining.try_into().unwrap_or(u32::MAX))?;
+                let timeout_ms = remaining.try_into().unwrap_or(u32::MAX);
+                self.radio.wait(self.inbox.frames(), timeout_ms)?;
                 continue;
             };
             let Some(frame) = self.frame.get_mut(..received.len) else {

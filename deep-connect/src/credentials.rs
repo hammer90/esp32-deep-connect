@@ -66,16 +66,16 @@ impl NetworkId {
 
     /// Derives the id from a name both sides already know, e.g. an SSID
     pub const fn from_name(name: &str) -> Self {
-        const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-        const FNV_PRIME: u64 = 0x0100_0000_01b3;
+        Self::from_hash(fnv1a(FNV_OFFSET_BASIS, name.as_bytes()))
+    }
 
-        let name = name.as_bytes();
-        let mut hash = FNV_OFFSET_BASIS;
-        let mut index = 0;
-        while index < name.len() {
-            hash = (hash ^ name[index] as u64).wrapping_mul(FNV_PRIME);
-            index += 1;
-        }
+    /// Another network for the same clients and keys, e.g. for a second server on the same device.
+    /// Both sides only have to agree on `id`.
+    pub const fn derived(&self, id: u16) -> Self {
+        Self::from_hash(fnv1a(fnv1a(FNV_OFFSET_BASIS, &self.0), &id.to_le_bytes()))
+    }
+
+    const fn from_hash(hash: u64) -> Self {
         let [a, b, c, d, e, ..] = hash.to_le_bytes();
         Self::new([a, b, c, d, e])
     }
@@ -85,6 +85,19 @@ impl NetworkId {
     }
 }
 
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+const fn fnv1a(mut hash: u64, data: &[u8]) -> u64 {
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+    let mut index = 0;
+    while index < data.len() {
+        hash = (hash ^ data[index] as u64).wrapping_mul(FNV_PRIME);
+        index += 1;
+    }
+    hash
+}
+
 /// What a client needs to know to reach its servers
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Credentials {
@@ -92,6 +105,16 @@ pub struct Credentials {
     /// Unique per network, tells the server which key belongs to a frame
     pub client: u8,
     pub key: Key,
+}
+
+impl Credentials {
+    /// The same client in the [derived](NetworkId::derived) network
+    pub fn derived(&self, id: u16) -> Self {
+        Self {
+            network: self.network.derived(id),
+            ..self.clone()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -138,5 +161,23 @@ mod network_id {
     fn from_name_depends_on_name() {
         assert_eq!(NetworkId::from_name("a"), NetworkId::from_name("a"));
         assert_ne!(NetworkId::from_name("a"), NetworkId::from_name("b"));
+    }
+
+    /// Clients and servers with different versions have to agree on it
+    #[test]
+    fn from_name_is_stable() {
+        const EXPECTED: [u8; 5] = [0x2a, 0x16, 0xbd, 0xe4, 0x47];
+
+        assert_eq!(NetworkId::from_name("ambient").as_bytes(), &EXPECTED);
+    }
+
+    #[test]
+    fn derived_depends_on_network_and_id() {
+        let network = NetworkId::from_name("a");
+
+        assert_eq!(network.derived(1), network.derived(1));
+        assert_ne!(network.derived(0), network);
+        assert_ne!(network.derived(1), network.derived(0x0100));
+        assert_ne!(network.derived(1), NetworkId::from_name("b").derived(1));
     }
 }

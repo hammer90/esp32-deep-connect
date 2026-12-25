@@ -1,5 +1,4 @@
-//! The global callback serves a single client or server only, so this is the only test of its
-//! process
+//! The global callback is shared by all tests of this process, so each one needs its own network
 
 mod common;
 
@@ -14,7 +13,8 @@ use common::*;
 use deep_connect::{
     on_frame,
     simulation::{frame_queue, Air, SimulatedRadio, SoftwareAes, TestRandom, RSSI},
-    Client, ClientState, Credentials, Delivery, MacAddress, Peer, Radio, Server,
+    Client, ClientState, Credentials, Delivery, FrameQueue, MacAddress, NetworkId, Peer, Radio,
+    Server, MAX_PAYLOAD_LEN,
 };
 
 const SERVER: MacAddress = [2, 0, 0, 0, 0, 2];
@@ -42,7 +42,7 @@ impl Radio for CallbackRadio {
         self.0.send(frame)
     }
 
-    fn wait(&mut self, _timeout_ms: u32) -> Result<(), Self::Error> {
+    fn wait(&mut self, _frames: &FrameQueue, _timeout_ms: u32) -> Result<(), Self::Error> {
         sleep(Duration::from_millis(1));
         Ok(())
     }
@@ -53,10 +53,10 @@ impl Radio for CallbackRadio {
 }
 
 /// Like the thread of the wifi driver
-fn run_driver(air: &Air, is_stopped: &AtomicBool) -> Vec<Delivery> {
+fn run_driver(air: &Air, sender: MacAddress, is_stopped: &AtomicBool) -> Vec<Delivery> {
     let mut deliveries = vec![];
     while !is_stopped.load(Ordering::Relaxed) {
-        for frame in sent_by(&air.log(), SERVER).iter().skip(deliveries.len()) {
+        for frame in sent_by(&air.log(), sender).iter().skip(deliveries.len()) {
             deliveries.push(on_frame(&frame.data, RSSI));
         }
         sleep(Duration::from_millis(1));
@@ -94,7 +94,7 @@ fn frames_reach_the_client_through_the_global_callback() {
     );
 
     let (response, deliveries) = scope(|scope| {
-        let driver = scope.spawn(|| run_driver(&air, &is_stopped));
+        let driver = scope.spawn(|| run_driver(&air, SERVER, &is_stopped));
         let channel = client.scan(DWELL_MS);
         let mut response = [0; 3];
         let received = client
@@ -112,4 +112,73 @@ fn frames_reach_the_client_through_the_global_callback() {
     assert_eq!(on_frame(&last_frame, RSSI), Delivery::Repeated);
     drop(client);
     assert_eq!(on_frame(&last_frame, RSSI), Delivery::Unknown);
+}
+
+/// Answers `requests` requests with the given response
+fn serve(air: &Air, network: NetworkId, requests: usize, response: &[u8]) -> Vec<Vec<u8>> {
+    let mut server = Server::new(
+        CallbackRadio(air.radio(SERVER, CHANNEL)),
+        SoftwareAes,
+        TestRandom,
+        network,
+        [Peer::new(7, KEY)],
+        request_buffers(1),
+        frame_queue(4),
+    );
+    let mut buffer = [0; MAX_PAYLOAD_LEN];
+    (0..requests)
+        .map(|_| {
+            let request = server.receive(&mut buffer, 10_000).unwrap().unwrap();
+            server.respond(request.reply_to.unwrap(), response).unwrap();
+            buffer[..request.len].to_vec()
+        })
+        .collect()
+}
+
+fn exchange(air: &Air, network: NetworkId, state: &ClientState, request: &[u8]) -> Vec<u8> {
+    let credentials = Credentials {
+        network,
+        client: 7,
+        key: KEY,
+    };
+    let mut client = Client::new(
+        air.radio(CLIENT, 1),
+        SoftwareAes,
+        TestRandom,
+        credentials,
+        state,
+        frame_queue(4),
+    );
+    if !client.is_channel_known() {
+        while client.scan(DWELL_MS).unwrap().is_none() {}
+    }
+    client.send(request).unwrap();
+    receive_within(&mut client, request, 5_000).unwrap()
+}
+
+#[test]
+fn servers_of_different_networks_share_the_global_callback() {
+    let main = NetworkId::from_name("two servers");
+    let derived = main.derived(0x1234);
+    let air = Air::default();
+    let state = ClientState::uninited();
+    let is_stopped = AtomicBool::new(false);
+
+    let (main_requests, derived_requests) = scope(|scope| {
+        let main_server = scope.spawn(|| serve(&air, main, 2, b"main"));
+        let derived_server = scope.spawn(|| serve(&air, derived, 1, b"derived"));
+        scope.spawn(|| run_driver(&air, CLIENT, &is_stopped));
+
+        assert_eq!(exchange(&air, main, &state, b"1"), b"main");
+        // the state of the main network is sufficient to reach the derived one without a scan
+        assert_eq!(exchange(&air, derived, &state, b"2"), b"derived");
+        assert_eq!(exchange(&air, main, &state, b"3"), b"main");
+
+        let requests = (main_server.join().unwrap(), derived_server.join().unwrap());
+        is_stopped.store(true, Ordering::Relaxed);
+        requests
+    });
+
+    assert_eq!(main_requests, [b"1", b"3"]);
+    assert_eq!(derived_requests, [b"2"]);
 }

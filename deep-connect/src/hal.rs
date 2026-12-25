@@ -21,15 +21,15 @@ pub trait Radio {
     /// Called once by each new client or server. All frames received from now on have to be passed to
     /// [`FrameQueue::push_if_matching`].
     ///
-    /// By default the queue replaces the one used by [`on_frame`](crate::on_frame), so nothing is
-    /// left to do for a driver with a global callback.
+    /// By default the queue is added to the ones served by [`on_frame`](crate::on_frame), so nothing
+    /// is left to do for a driver with a global callback.
     fn deliver_to(&mut self, frames: &'static FrameQueue) {
         queue::register(frames);
     }
 
-    /// Blocks until a frame is [queued](crate::Delivery::Queued) or the timeout is over. Has to
-    /// return immediately if one was queued since the last call, returning too early does no harm.
-    fn wait(&mut self, timeout_ms: u32) -> Result<(), Self::Error>;
+    /// Blocks until `frames` is not [empty](FrameQueue::is_empty) or the timeout is over, returning
+    /// too early does no harm.
+    fn wait(&mut self, frames: &FrameQueue, timeout_ms: u32) -> Result<(), Self::Error>;
 
     /// Monotonic clock
     fn now_ms(&self) -> u64;

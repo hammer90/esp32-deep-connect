@@ -2,7 +2,7 @@
 //! server. Neither of them ever waits for the other one.
 
 use core::{
-    ptr,
+    iter, ptr,
     sync::atomic::{AtomicBool, AtomicI8, AtomicPtr, AtomicU32, AtomicU8, AtomicUsize, Ordering},
 };
 
@@ -102,6 +102,8 @@ pub struct FrameQueue {
     is_claimed: AtomicBool,
     /// Bytes of a [`ReceiveFilter`], nothing is accepted without [`IS_ACTIVE`]
     filter: [AtomicU32; 2],
+    is_registered: AtomicBool,
+    next_registered: AtomicPtr<FrameQueue>,
 }
 
 const IS_ACTIVE: u8 = 1;
@@ -121,7 +123,15 @@ impl FrameQueue {
             next_pop: AtomicUsize::new(0),
             is_claimed: AtomicBool::new(false),
             filter: [const { AtomicU32::new(0) }; 2],
+            is_registered: AtomicBool::new(false),
+            next_registered: AtomicPtr::new(ptr::null_mut()),
         }
+    }
+
+    /// Only reliable in the thread polling the client or server
+    pub fn is_empty(&self) -> bool {
+        let index = self.next_pop.load(Ordering::Relaxed);
+        !self.buffers[index].is_queued.load(Ordering::Acquire)
     }
 
     /// Meant for the receive callback of a wifi driver, never blocks or decrypts anything. Must not
@@ -194,6 +204,10 @@ impl Inbox {
         Self { queue }
     }
 
+    pub fn frames(&self) -> &'static FrameQueue {
+        self.queue
+    }
+
     pub fn pop(&mut self, target: &mut [u8; MAX_FRAME_LEN]) -> Option<ReceivedFrame> {
         let index = self.queue.next_pop.load(Ordering::Relaxed);
         let received = self.queue.buffers[index].take(target)?;
@@ -211,23 +225,45 @@ impl Drop for Inbox {
     }
 }
 
-/// The callbacks of wifi drivers have no context argument
+/// Head of a linked list, because the callbacks of wifi drivers have no context argument. Queues are
+/// never removed, the ones without a client or server accept nothing.
 static REGISTERED: AtomicPtr<FrameQueue> = AtomicPtr::new(ptr::null_mut());
 
 pub(crate) fn register(queue: &'static FrameQueue) {
-    REGISTERED.store(ptr::from_ref(queue).cast_mut(), Ordering::Release);
+    if queue.is_registered.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let new_head = ptr::from_ref(queue).cast_mut();
+    let mut head = REGISTERED.load(Ordering::Relaxed);
+    loop {
+        queue.next_registered.store(head, Ordering::Relaxed);
+        match REGISTERED.compare_exchange_weak(head, new_head, Ordering::Release, Ordering::Relaxed)
+        {
+            Ok(_) => return,
+            Err(changed_head) => head = changed_head,
+        }
+    }
 }
 
-/// Passes a frame to the client or server created last, see [`FrameQueue::push_if_matching`].
-/// The thread blocked in [`Radio::wait`](crate::Radio::wait) has to be woken up if it is
-/// [`Delivery::Queued`].
 #[allow(unsafe_code)]
-pub fn on_frame(frame: &[u8], rssi: i8) -> Delivery {
+fn load_registered(queue: &AtomicPtr<FrameQueue>) -> Option<&'static FrameQueue> {
     // SAFETY: only null or a reference with static lifetime is ever stored
-    let queue: Option<&'static FrameQueue> = unsafe { REGISTERED.load(Ordering::Acquire).as_ref() };
-    queue.map_or(Delivery::Unknown, |queue| {
-        queue.push_if_matching(frame, rssi)
+    unsafe { queue.load(Ordering::Acquire).as_ref() }
+}
+
+/// Passes a frame to the client or server it belongs to, see [`FrameQueue::push_if_matching`].
+/// All threads blocked in [`Radio::wait`](crate::Radio::wait) have to be woken up if it is
+/// [`Delivery::Queued`].
+///
+/// Several clients and servers can exist at the same time as long as they differ in their network,
+/// see [`NetworkId::derived`]. Clients with different ids can share a network.
+pub fn on_frame(frame: &[u8], rssi: i8) -> Delivery {
+    iter::successors(load_registered(&REGISTERED), |queue| {
+        load_registered(&queue.next_registered)
     })
+    .map(|queue| queue.push_if_matching(frame, rssi))
+    .find(|delivery| *delivery != Delivery::Unknown)
+    .unwrap_or(Delivery::Unknown)
 }
 
 #[cfg(test)]
@@ -380,6 +416,20 @@ mod test {
         assert_eq!(pop(&mut inbox), None);
         assert_eq!(push(queue, &frame(1)), Delivery::Queued);
         assert_eq!(pop(&mut inbox), Some(frame(1)));
+    }
+
+    #[test]
+    fn is_empty_until_a_frame_is_queued() {
+        let queue = queue();
+        let mut inbox = open(queue);
+        assert!(queue.is_empty());
+
+        for counter in 0..2 * BUFFERS as u32 {
+            assert_eq!(push(queue, &frame(counter)), Delivery::Queued);
+            assert!(!queue.is_empty());
+            assert_eq!(pop(&mut inbox), Some(frame(counter)));
+            assert!(queue.is_empty());
+        }
     }
 
     #[test]

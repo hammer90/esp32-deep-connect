@@ -2,14 +2,14 @@ use std::{
     ffi::{c_int, c_void},
     ptr, slice,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicU32, Ordering},
         Condvar, Mutex, MutexGuard, PoisonError,
     },
     thread::sleep,
     time::{Duration, Instant},
 };
 
-use deep_connect::{Delivery, MacAddress, Radio};
+use deep_connect::{Delivery, FrameQueue, MacAddress, Radio};
 use esp_idf_sys::{
     esp, esp_80211_tx_info_t, esp_err_t, esp_event_base_t, esp_event_handler_register,
     esp_event_handler_unregister, esp_wifi_80211_tx, esp_wifi_get_channel, esp_wifi_get_mac,
@@ -18,8 +18,8 @@ use esp_idf_sys::{
     wifi_interface_t, wifi_interface_t_WIFI_IF_STA, wifi_promiscuous_filter_t,
     wifi_promiscuous_pkt_t, wifi_promiscuous_pkt_type_t, wifi_promiscuous_pkt_type_t_WIFI_PKT_DATA,
     wifi_ps_type_t_WIFI_PS_NONE, wifi_second_chan_t_WIFI_SECOND_CHAN_NONE,
-    wifi_tx_status_t_WIFI_SEND_SUCCESS, EspError, ESP_ERR_INVALID_STATE, ESP_ERR_NO_MEM,
-    ESP_EVENT_ANY_ID, WIFI_EVENT, WIFI_PROMIS_FILTER_MASK_DATA,
+    wifi_tx_status_t_WIFI_SEND_SUCCESS, EspError, ESP_ERR_NO_MEM, ESP_EVENT_ANY_ID, WIFI_EVENT,
+    WIFI_PROMIS_FILTER_MASK_DATA,
 };
 use log::warn;
 
@@ -49,15 +49,39 @@ fn set_max_transmissions(count: u8) -> Result<(), EspError> {
     esp!(unsafe { esp_wifi_internal_set_retry_counter(count.into(), count.into()) })
 }
 
-static IS_RADIO_USED: AtomicBool = AtomicBool::new(false);
+static INSTANCES: Mutex<usize> = Mutex::new(0);
 static LOST_FRAMES: AtomicU32 = AtomicU32::new(0);
-static IS_FRAME_QUEUED: Mutex<bool> = Mutex::new(false);
+/// Closes the gap between checking a queue and waiting for [`FRAME_QUEUED`]
+static QUEUE_CHECK: Mutex<()> = Mutex::new(());
 static FRAME_QUEUED: Condvar = Condvar::new();
 
-fn is_frame_queued() -> MutexGuard<'static, bool> {
-    IS_FRAME_QUEUED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+fn instances() -> MutexGuard<'static, usize> {
+    INSTANCES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn queue_check() -> MutexGuard<'static, ()> {
+    QUEUE_CHECK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn start_receiving() -> Result<(), EspError> {
+    let data_frames = wifi_promiscuous_filter_t {
+        filter_mask: WIFI_PROMIS_FILTER_MASK_DATA,
+    };
+    unsafe {
+        // frames sent while the modem sleeps would be lost
+        esp!(esp_wifi_set_ps(wifi_ps_type_t_WIFI_PS_NONE))?;
+        esp!(esp_wifi_set_promiscuous_filter(&data_frames))?;
+        esp!(esp_wifi_set_promiscuous_rx_cb(Some(on_frame)))?;
+        esp!(esp_wifi_register_80211_tx_cb(Some(on_sent)))?;
+    }
+    resume_receiving()
+}
+
+fn stop_receiving() {
+    if let Err(e) = esp!(unsafe { esp_wifi_set_promiscuous(false) }) {
+        warn!("failed to stop receiving raw frames: {}", e);
+    }
+    unsafe { esp_wifi_set_promiscuous_rx_cb(None) };
 }
 
 /// How the wifi hardware finished a frame
@@ -93,7 +117,10 @@ pub fn last_transmission() -> Option<Transmission> {
 }
 
 /// Sends and receives raw frames next to the regular usage of the station and access point
-/// interfaces, only one instance can exist at a time.
+/// interfaces.
+///
+/// Several instances share the hardware, so a client scanning for its server also changes the channel
+/// of all others. The same applies to the options, set them only for the instance living the longest.
 ///
 /// The hardware repeats each frame which is not acknowledged by the receiver, see
 /// [`EspRadio::with_max_transmissions`].
@@ -108,31 +135,19 @@ impl EspRadio {
     /// The wifi has to be started with an enabled station interface and must stay so until this is
     /// dropped.
     pub fn start() -> Result<Self, EspError> {
-        if IS_RADIO_USED.swap(true, Ordering::Acquire) {
-            return Err(EspError::from_infallible::<ESP_ERR_INVALID_STATE>());
+        let mut address = MacAddress::default();
+        esp!(unsafe { esp_wifi_get_mac(wifi_interface_t_WIFI_IF_STA, address.as_mut_ptr()) })?;
+        let mut instances = instances();
+        if *instances == 0 {
+            start_receiving().inspect_err(|_| stop_receiving())?;
         }
-        let mut radio = Self {
+        *instances += 1;
+        Ok(Self {
             has_max_transmissions: false,
             is_acknowledging_any_bssid: false,
-            address: MacAddress::default(),
+            address,
             start: Instant::now(),
-        };
-        let data_frames = wifi_promiscuous_filter_t {
-            filter_mask: WIFI_PROMIS_FILTER_MASK_DATA,
-        };
-        unsafe {
-            esp!(esp_wifi_get_mac(
-                wifi_interface_t_WIFI_IF_STA,
-                radio.address.as_mut_ptr()
-            ))?;
-            // frames sent while the modem sleeps would be lost
-            esp!(esp_wifi_set_ps(wifi_ps_type_t_WIFI_PS_NONE))?;
-            esp!(esp_wifi_set_promiscuous_filter(&data_frames))?;
-            esp!(esp_wifi_set_promiscuous_rx_cb(Some(on_frame)))?;
-            esp!(esp_wifi_register_80211_tx_cb(Some(on_sent)))?;
-        }
-        resume_receiving()?;
-        Ok(radio)
+        })
     }
 
     /// Limits how often a frame is sent as long as it is not acknowledged, by default up to 32
@@ -179,9 +194,6 @@ pub fn resume_receiving() -> Result<(), EspError> {
 
 impl Drop for EspRadio {
     fn drop(&mut self) {
-        if let Err(e) = esp!(unsafe { esp_wifi_set_promiscuous(false) }) {
-            warn!("failed to stop receiving raw frames: {}", e);
-        }
         if self.has_max_transmissions {
             if let Err(e) = set_max_transmissions(DEFAULT_TRANSMISSIONS) {
                 warn!("failed to restore the maximum of transmissions: {}", e);
@@ -192,8 +204,11 @@ impl Drop for EspRadio {
                 esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, Some(on_wifi_event))
             };
         }
-        unsafe { esp_wifi_set_promiscuous_rx_cb(None) };
-        IS_RADIO_USED.store(false, Ordering::Release);
+        let mut instances = instances();
+        *instances -= 1;
+        if *instances == 0 {
+            stop_receiving();
+        }
     }
 }
 
@@ -237,7 +252,7 @@ impl Radio for EspRadio {
         result
     }
 
-    fn wait(&mut self, timeout_ms: u32) -> Result<(), Self::Error> {
+    fn wait(&mut self, frames: &FrameQueue, timeout_ms: u32) -> Result<(), Self::Error> {
         let failure = transmissions().unreported_failure.take();
         if let Some(failure) = failure {
             warn!("frame not acknowledged, sent for {:?}", failure.duration);
@@ -247,10 +262,9 @@ impl Radio for EspRadio {
             warn!("{} frames lost, all buffers were in use", lost_frames);
         }
         let timeout = Duration::from_millis(timeout_ms.into());
-        let (mut is_queued, _) = FRAME_QUEUED
-            .wait_timeout_while(is_frame_queued(), timeout, |is_queued| !*is_queued)
+        let _ = FRAME_QUEUED
+            .wait_timeout_while(queue_check(), timeout, |()| frames.is_empty())
             .unwrap_or_else(PoisonError::into_inner);
-        *is_queued = false;
         Ok(())
     }
 
@@ -285,8 +299,8 @@ unsafe extern "C" fn on_frame(packet: *mut c_void, packet_type: wifi_promiscuous
 
     match deep_connect::on_frame(frame, control.rssi() as i8) {
         Delivery::Queued => {
-            *is_frame_queued() = true;
-            FRAME_QUEUED.notify_one();
+            drop(queue_check());
+            FRAME_QUEUED.notify_all();
         }
         Delivery::Lost => {
             LOST_FRAMES.fetch_add(1, Ordering::Relaxed);
