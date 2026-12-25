@@ -10,7 +10,7 @@ use std::{
 
 use common::*;
 use deep_connect::{
-    simulation::{Air, SoftwareAes, TestRandom},
+    simulation::{frame_queue, Air, SoftwareAes, TestRandom},
     ClientState, Key, MacAddress, Peer, Server,
 };
 
@@ -27,6 +27,10 @@ fn address(server: u8) -> MacAddress {
 }
 
 fn server_on(air: &Air, server: u8, channel: u8) -> TestServer {
+    server_with(air, server, channel, FRAME_BUFFERS)
+}
+
+fn server_with(air: &Air, server: u8, channel: u8, frame_buffers: usize) -> TestServer {
     Server::new(
         air.radio(address(server), channel),
         SoftwareAes,
@@ -34,6 +38,7 @@ fn server_on(air: &Air, server: u8, channel: u8) -> TestServer {
         NETWORK,
         CLIENTS.map(|client| Peer::new(client, KEY)).into(),
         request_buffers(CLIENTS.len()),
+        frame_queue(frame_buffers),
     )
     .with_group(GROUP_KEY)
 }
@@ -296,6 +301,24 @@ fn slow_primary_answers_clients_sending_together_alone() {
 }
 
 #[test]
+fn repetitions_by_the_hardware_do_not_displace_other_clients() {
+    let air = Air::accelerated(SPEED);
+    air.repeat_each_frame(31);
+    let server = EchoServer::spawn_slow(
+        server_with(&air, 1, CHANNEL, CLIENTS.len()),
+        simulated_ms(200),
+    );
+    wait_until("no primary server", || server.is_primary());
+    let states = [const { ClientState::uninited() }; CLIENTS.len()];
+    let mut clients = connected_clients(&air, &states);
+
+    let requests = send_together(&mut clients);
+
+    assert_all_answered(&mut clients, &requests);
+    assert!(server.stop().ends_with(&requests));
+}
+
+#[test]
 fn slow_secondary_notices_the_responses_of_the_primary() {
     let air = Air::accelerated(SPEED);
     let (_primary, secondaries) = start_slow_group(&air, [2], Duration::ZERO, simulated_ms(400));
@@ -429,6 +452,7 @@ fn servers_with_another_key_are_ignored() {
         NETWORK,
         vec![],
         request_buffers(1),
+        frame_queue(FRAME_BUFFERS),
     )
     .with_group(Key::new([8; 32]));
     let foreign = EchoServer::spawn(foreign);

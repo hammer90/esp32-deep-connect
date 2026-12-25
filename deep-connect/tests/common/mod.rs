@@ -10,7 +10,7 @@ use std::{
 };
 
 use deep_connect::{
-    simulation::{Air, AirFrame, SimulatedRadio, SoftwareAes, TestRandom, RSSI},
+    simulation::{frame_queue, Air, AirFrame, SimulatedRadio, SoftwareAes, TestRandom, RSSI},
     Client, ClientState, Credentials, Key, MacAddress, NetworkId, Peer, RequestBuffer, Role,
     Server, MAX_PAYLOAD_LEN,
 };
@@ -20,6 +20,7 @@ pub const KEY: Key = Key::new([1; 32]);
 pub const CLIENT: MacAddress = [2, 0, 0, 0, 0, 1];
 pub const TIMEOUT_MS: u32 = 300;
 pub const DWELL_MS: u32 = 30;
+pub const FRAME_BUFFERS: usize = 32;
 
 pub type TestClient<'s> = Client<'s, SimulatedRadio, SoftwareAes, TestRandom>;
 pub type TestServer =
@@ -126,6 +127,7 @@ pub fn wake_up_as<'s>(
         TestRandom,
         credentials,
         state,
+        frame_queue(FRAME_BUFFERS),
     )
 }
 

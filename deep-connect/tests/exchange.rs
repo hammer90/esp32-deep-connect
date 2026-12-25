@@ -4,7 +4,7 @@ use std::{collections::HashSet, thread};
 
 use common::*;
 use deep_connect::{
-    simulation::{Air, AirFrame, SoftwareAes, TestRandom},
+    simulation::{frame_queue, Air, AirFrame, SoftwareAes, TestRandom},
     ClientState, Error, Key, MacAddress, Peer, Server, MAX_PAYLOAD_LEN,
 };
 
@@ -24,6 +24,7 @@ impl EchoServer {
             NETWORK,
             vec![Peer::new(6, Key::new([6; 32])), Peer::new(7, key)],
             request_buffers(1),
+            frame_queue(FRAME_BUFFERS),
         ))
     }
 }

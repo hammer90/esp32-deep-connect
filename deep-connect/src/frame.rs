@@ -17,11 +17,16 @@ pub(crate) const BROADCAST: MacAddress = [0xff; 6];
 const FRAME_CONTROL: [u8; 2] = [0x08, 0x00];
 const SNAP_HEADER: [u8; 8] = [0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0xb5];
 
+/// The bytes before are the retry flag and the duration, both are set by the hardware
+pub(crate) const UNCHANGED_BY_REPETITION: usize = 4;
+
 const ADDRESSES: Range<usize> = 4..22;
 const RECEIVER: Range<usize> = 4..10;
 const SENDER: Range<usize> = 10..16;
 const NETWORK: Range<usize> = 16..21;
 const CLIENT: usize = 21;
+#[cfg(any(test, feature = "simulation"))]
+pub(crate) const SEQUENCE_CONTROL: Range<usize> = 22..24;
 const SNAP: Range<usize> = 24..32;
 const SESSION: Range<usize> = 32..40;
 const COUNTER: Range<usize> = 40..44;
@@ -65,7 +70,7 @@ impl Kind {
 
 /// Cheap check to drop foreign frames before they are queued or decrypted
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub struct ReceiveFilter {
+pub(crate) struct ReceiveFilter {
     pub network: NetworkId,
     /// `None` accepts the frames of all clients
     pub client: Option<u8>,
@@ -228,6 +233,24 @@ pub(crate) fn array<const N: usize>(slice: &[u8]) -> [u8; N] {
     let mut array = [0; N];
     array.copy_from_slice(slice);
     array
+}
+
+/// Not authentic, but accepted by a [`ReceiveFilter`]
+#[cfg(test)]
+pub(crate) fn example_frame(network: NetworkId, client: u8, counter: u32) -> Vec<u8> {
+    let mut frame = vec![counter as u8; MIN_FRAME_LEN + 10];
+    let header = Header {
+        receiver: BROADCAST,
+        sender: [client; 6],
+        network,
+        client,
+        sequence: Sequence {
+            session: [client; 8],
+            counter,
+        },
+    };
+    header.write(&mut frame);
+    frame
 }
 
 #[cfg(test)]

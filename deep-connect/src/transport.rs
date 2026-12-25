@@ -2,6 +2,7 @@ use core::{fmt, ops::Range};
 
 use crate::{
     frame::{Context, Direction, Header, MessageHeader, ReceiveFilter, MAX_PAYLOAD_LEN},
+    queue::{FrameQueue, Inbox},
     sequence::Sequence,
     BlockCipher, MacAddress, NetworkId, Radio, Random, MAX_FRAME_LEN,
 };
@@ -55,15 +56,27 @@ pub(crate) struct Transport<R, C, G> {
     pub cipher: C,
     pub random: G,
     frame: [u8; MAX_FRAME_LEN],
+    filter: ReceiveFilter,
+    inbox: Inbox,
 }
 
 impl<R: Radio, C: BlockCipher, G: Random> Transport<R, C, G> {
-    pub fn new(radio: R, cipher: C, random: G) -> Self {
+    pub fn new(
+        mut radio: R,
+        cipher: C,
+        random: G,
+        filter: ReceiveFilter,
+        frames: &'static FrameQueue,
+    ) -> Self {
+        let inbox = Inbox::open(frames, &filter);
+        radio.deliver_to(frames);
         Self {
             radio,
             cipher,
             random,
             frame: [0; MAX_FRAME_LEN],
+            filter,
+            inbox,
         }
     }
 
@@ -105,28 +118,29 @@ impl<R: Radio, C: BlockCipher, G: Random> Transport<R, C, G> {
         Ok(self.radio.send(&self.frame[..len])?)
     }
 
-    /// Returns the next authentic frame, the ones without a context are dropped
+    /// Returns the next authentic frame, the ones without a context are dropped. Already received
+    /// frames are returned even if the deadline is over.
     pub fn receive<'k>(
         &mut self,
         deadline: u64,
-        filter: &ReceiveFilter,
         context_of: impl Fn(&Header) -> Option<Context<'k>>,
     ) -> Result<Option<Incoming>, R::Error> {
         loop {
-            let remaining = deadline.saturating_sub(self.radio.now_ms());
-            let Some(received) = self
-                .radio
-                .receive(&mut self.frame, remaining.try_into().unwrap_or(u32::MAX))?
-            else {
-                return Ok(None);
+            let Some(received) = self.inbox.pop(&mut self.frame) else {
+                let remaining = deadline.saturating_sub(self.radio.now_ms());
+                if remaining == 0 {
+                    return Ok(None);
+                }
+                self.radio.wait(remaining.try_into().unwrap_or(u32::MAX))?;
+                continue;
             };
             let Some(frame) = self.frame.get_mut(..received.len) else {
                 continue;
             };
-            if !filter.accepts(frame) {
+            if !self.filter.accepts(frame) {
                 continue;
             }
-            let header = Header::read(frame, filter.network);
+            let header = Header::read(frame, self.filter.network);
             let Some(context) = context_of(&header) else {
                 continue;
             };

@@ -1,12 +1,15 @@
 use std::{
     ffi::{c_int, c_void},
     ptr, slice,
-    sync::{Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Condvar, Mutex, MutexGuard, PoisonError,
+    },
     thread::sleep,
     time::{Duration, Instant},
 };
 
-use deep_connect::{MacAddress, Radio, ReceiveFilter, ReceivedFrame, MAX_FRAME_LEN};
+use deep_connect::{Delivery, MacAddress, Radio};
 use esp_idf_sys::{
     esp, esp_80211_tx_info_t, esp_err_t, esp_event_base_t, esp_event_handler_register,
     esp_event_handler_unregister, esp_wifi_80211_tx, esp_wifi_get_channel, esp_wifi_get_mac,
@@ -15,8 +18,8 @@ use esp_idf_sys::{
     wifi_interface_t, wifi_interface_t_WIFI_IF_STA, wifi_promiscuous_filter_t,
     wifi_promiscuous_pkt_t, wifi_promiscuous_pkt_type_t, wifi_promiscuous_pkt_type_t_WIFI_PKT_DATA,
     wifi_ps_type_t_WIFI_PS_NONE, wifi_second_chan_t_WIFI_SECOND_CHAN_NONE,
-    wifi_tx_status_t_WIFI_SEND_SUCCESS, EspError, ESP_ERR_INVALID_ARG, ESP_ERR_INVALID_STATE,
-    ESP_ERR_NO_MEM, ESP_EVENT_ANY_ID, WIFI_EVENT, WIFI_PROMIS_FILTER_MASK_DATA,
+    wifi_tx_status_t_WIFI_SEND_SUCCESS, EspError, ESP_ERR_INVALID_STATE, ESP_ERR_NO_MEM,
+    ESP_EVENT_ANY_ID, WIFI_EVENT, WIFI_PROMIS_FILTER_MASK_DATA,
 };
 use log::warn;
 
@@ -46,70 +49,15 @@ fn set_max_transmissions(count: u8) -> Result<(), EspError> {
     esp!(unsafe { esp_wifi_internal_set_retry_counter(count.into(), count.into()) })
 }
 
-/// Memory for a single received frame of any length, see [`EspRadio::start`]
-pub struct FrameBuffer {
-    data: [u8; MAX_FRAME_LEN],
-    received: ReceivedFrame,
-}
-
-impl FrameBuffer {
-    pub const fn new() -> Self {
-        Self {
-            data: [0; MAX_FRAME_LEN],
-            received: ReceivedFrame { len: 0, rssi: 0 },
-        }
-    }
-}
-
-impl Default for FrameBuffer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Queues the received frames without allocating memory
-struct Sink {
-    filter: ReceiveFilter,
-    buffers: Vec<FrameBuffer>,
-    oldest: usize,
-    queued: usize,
-}
-
-impl Sink {
-    /// The frame is lost if all buffers are in use, clients repeat it then
-    fn push(&mut self, frame: &[u8], rssi: i8) {
-        if self.queued == self.buffers.len() {
-            return;
-        }
-        let index = (self.oldest + self.queued) % self.buffers.len();
-        let buffer = &mut self.buffers[index];
-        buffer.data[..frame.len()].copy_from_slice(frame);
-        buffer.received = ReceivedFrame {
-            len: frame.len(),
-            rssi,
-        };
-        self.queued += 1;
-    }
-
-    fn pop(&mut self, target: &mut [u8]) -> Option<ReceivedFrame> {
-        if self.queued == 0 {
-            return None;
-        }
-        let FrameBuffer { data, received } = &self.buffers[self.oldest];
-        let len = received.len.min(target.len());
-        target[..len].copy_from_slice(&data[..len]);
-        self.oldest = (self.oldest + 1) % self.buffers.len();
-        self.queued -= 1;
-        Some(ReceivedFrame { len, ..*received })
-    }
-}
-
-/// The callback of the wifi driver has no context argument
-static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+static IS_RADIO_USED: AtomicBool = AtomicBool::new(false);
+static LOST_FRAMES: AtomicU32 = AtomicU32::new(0);
+static IS_FRAME_QUEUED: Mutex<bool> = Mutex::new(false);
 static FRAME_QUEUED: Condvar = Condvar::new();
 
-fn sink() -> MutexGuard<'static, Option<Sink>> {
-    SINK.lock().unwrap_or_else(PoisonError::into_inner)
+fn is_frame_queued() -> MutexGuard<'static, bool> {
+    IS_FRAME_QUEUED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// How the wifi hardware finished a frame
@@ -159,24 +107,9 @@ pub struct EspRadio {
 impl EspRadio {
     /// The wifi has to be started with an enabled station interface and must stay so until this is
     /// dropped.
-    ///
-    /// `buffers` keep the frames received between two calls of [`Radio::receive`], further ones are
-    /// lost. Each repetition of a frame by the hardware needs a buffer of its own.
-    pub fn start(filter: ReceiveFilter, buffers: Vec<FrameBuffer>) -> Result<Self, EspError> {
-        if buffers.is_empty() {
-            return Err(EspError::from_infallible::<ESP_ERR_INVALID_ARG>());
-        }
-        {
-            let mut sink = sink();
-            if sink.is_some() {
-                return Err(EspError::from_infallible::<ESP_ERR_INVALID_STATE>());
-            }
-            *sink = Some(Sink {
-                filter,
-                buffers,
-                oldest: 0,
-                queued: 0,
-            });
+    pub fn start() -> Result<Self, EspError> {
+        if IS_RADIO_USED.swap(true, Ordering::Acquire) {
+            return Err(EspError::from_infallible::<ESP_ERR_INVALID_STATE>());
         }
         let mut radio = Self {
             has_max_transmissions: false,
@@ -260,7 +193,7 @@ impl Drop for EspRadio {
             };
         }
         unsafe { esp_wifi_set_promiscuous_rx_cb(None) };
-        *sink() = None;
+        IS_RADIO_USED.store(false, Ordering::Release);
     }
 }
 
@@ -304,22 +237,21 @@ impl Radio for EspRadio {
         result
     }
 
-    fn receive(
-        &mut self,
-        buffer: &mut [u8],
-        timeout_ms: u32,
-    ) -> Result<Option<ReceivedFrame>, Self::Error> {
+    fn wait(&mut self, timeout_ms: u32) -> Result<(), Self::Error> {
         let failure = transmissions().unreported_failure.take();
         if let Some(failure) = failure {
             warn!("frame not acknowledged, sent for {:?}", failure.duration);
         }
+        let lost_frames = LOST_FRAMES.swap(0, Ordering::Relaxed);
+        if lost_frames > 0 {
+            warn!("{} frames lost, all buffers were in use", lost_frames);
+        }
         let timeout = Duration::from_millis(timeout_ms.into());
-        let (mut sink, _) = FRAME_QUEUED
-            .wait_timeout_while(sink(), timeout, |sink| {
-                sink.as_ref().is_some_and(|sink| sink.queued == 0)
-            })
+        let (mut is_queued, _) = FRAME_QUEUED
+            .wait_timeout_while(is_frame_queued(), timeout, |is_queued| !*is_queued)
             .unwrap_or_else(PoisonError::into_inner);
-        Ok(sink.as_mut().and_then(|sink| sink.pop(buffer)))
+        *is_queued = false;
+        Ok(())
     }
 
     fn now_ms(&self) -> u64 {
@@ -341,7 +273,7 @@ unsafe extern "C" fn on_sent(info: *const esp_80211_tx_info_t) {
     }
 }
 
-/// Runs in the task of the wifi driver, so foreign frames have to be dropped as fast as possible
+/// Runs in the task of the wifi driver, so it has to be fast
 unsafe extern "C" fn on_frame(packet: *mut c_void, packet_type: wifi_promiscuous_pkt_type_t) {
     if packet_type != wifi_promiscuous_pkt_type_t_WIFI_PKT_DATA {
         return;
@@ -351,12 +283,14 @@ unsafe extern "C" fn on_frame(packet: *mut c_void, packet_type: wifi_promiscuous
     let len = (control.sig_len() as usize).saturating_sub(FRAME_CHECK_SEQUENCE_LEN);
     let frame = slice::from_raw_parts((*packet).payload.as_ptr(), len);
 
-    let mut sink = sink();
-    let Some(sink) = sink.as_mut() else {
-        return;
-    };
-    if sink.filter.accepts(frame) {
-        sink.push(frame, control.rssi() as i8);
-        FRAME_QUEUED.notify_one();
+    match deep_connect::on_frame(frame, control.rssi() as i8) {
+        Delivery::Queued => {
+            *is_frame_queued() = true;
+            FRAME_QUEUED.notify_one();
+        }
+        Delivery::Lost => {
+            LOST_FRAMES.fetch_add(1, Ordering::Relaxed);
+        }
+        Delivery::Repeated | Delivery::Unknown => {}
     }
 }

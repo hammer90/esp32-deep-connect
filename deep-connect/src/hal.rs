@@ -1,13 +1,10 @@
-use crate::Key;
+use crate::{
+    queue::{self, FrameQueue},
+    Key,
+};
 
 pub type MacAddress = [u8; 6];
 pub type Block = [u8; 16];
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub struct ReceivedFrame {
-    pub len: usize,
-    pub rssi: i8,
-}
 
 /// Sends and receives raw 802.11 frames, from the frame control field up to but without the FCS.
 pub trait Radio {
@@ -21,17 +18,18 @@ pub trait Radio {
 
     fn send(&mut self, frame: &[u8]) -> Result<(), Self::Error>;
 
-    /// Returns `None` if there was no frame within the timeout. With a timeout of 0 only an already
-    /// received frame is returned. Frames refused by a [`ReceiveFilter`](crate::ReceiveFilter) may be dropped.
+    /// Called once by each new client or server. All frames received from now on have to be passed to
+    /// [`FrameQueue::push_if_matching`].
     ///
-    /// All other frames received between two calls have to be queued by the implementation: several
-    /// clients may send at the same time while the application is still busy with a request, and
-    /// nobody else listens then.
-    fn receive(
-        &mut self,
-        buffer: &mut [u8],
-        timeout_ms: u32,
-    ) -> Result<Option<ReceivedFrame>, Self::Error>;
+    /// By default the queue replaces the one used by [`on_frame`](crate::on_frame), so nothing is
+    /// left to do for a driver with a global callback.
+    fn deliver_to(&mut self, frames: &'static FrameQueue) {
+        queue::register(frames);
+    }
+
+    /// Blocks until a frame is [queued](crate::Delivery::Queued) or the timeout is over. Has to
+    /// return immediately if one was queued since the last call, returning too early does no harm.
+    fn wait(&mut self, timeout_ms: u32) -> Result<(), Self::Error>;
 
     /// Monotonic clock
     fn now_ms(&self) -> u64;

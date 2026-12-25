@@ -8,7 +8,7 @@
 //!
 //! See the README for the frame format and the security properties.
 #![cfg_attr(not(any(test, feature = "simulation")), no_std)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod ccm;
 mod client;
@@ -18,6 +18,7 @@ mod group;
 mod hal;
 mod peer;
 mod pending;
+mod queue;
 mod sequence;
 mod server;
 #[cfg(feature = "simulation")]
@@ -27,11 +28,12 @@ mod transport;
 
 pub use client::{Client, Response};
 pub use credentials::{Credentials, Key, NetworkId};
-pub use frame::{ReceiveFilter, MAX_FRAME_LEN, MAX_PAYLOAD_LEN};
+pub use frame::{MAX_FRAME_LEN, MAX_PAYLOAD_LEN};
 pub use group::{Role, MAX_SERVERS};
-pub use hal::{Block, BlockCipher, MacAddress, Radio, Random, ReceivedFrame};
+pub use hal::{Block, BlockCipher, MacAddress, Radio, Random};
 pub use peer::Peer;
 pub use pending::RequestBuffer;
+pub use queue::{on_frame, Delivery, FrameBuffer, FrameQueue};
 pub use server::{ReplyTo, Request, Server};
 pub use state::ClientState;
 pub use transport::Error;

@@ -5,7 +5,7 @@ use crate::{
     pending::{PendingRequests, RequestBuffer},
     sequence::{Challenge, Sequence, Session, NO_CHALLENGE},
     transport::{Incoming, Outgoing, Transport},
-    BlockCipher, Error, Key, MacAddress, NetworkId, Peer, Radio, Random, Role,
+    BlockCipher, Error, FrameQueue, Key, MacAddress, NetworkId, Peer, Radio, Random, Role,
 };
 
 /// Needed to answer a request, can only be used once
@@ -61,12 +61,27 @@ where
     /// responses of the primary one, so one per client is recommended. If all of them are in use,
     /// the oldest request is returned early. A single buffer is sufficient without a group.
     ///
+    /// `frames` keeps everything received between two calls of [`Server::receive`], so it needs a
+    /// buffer for each frame which might arrive while the application is busy with a request.
+    ///
     /// # Panics
     ///
-    /// Without any buffer
-    pub fn new(radio: R, cipher: C, random: G, network: NetworkId, peers: P, buffers: Q) -> Self {
+    /// Without any buffer or if `frames` is already used by another client or server
+    pub fn new(
+        radio: R,
+        cipher: C,
+        random: G,
+        network: NetworkId,
+        peers: P,
+        buffers: Q,
+        frames: &'static FrameQueue,
+    ) -> Self {
+        let filter = ReceiveFilter {
+            network,
+            client: None,
+        };
         Self {
-            transport: Transport::new(radio, cipher, random),
+            transport: Transport::new(radio, cipher, random, filter, frames),
             network,
             peers,
             sequence: Sequence::uninited(),
@@ -166,14 +181,10 @@ where
 
     /// Returns the next frame of a client or of another server to a client
     fn next_frame(&mut self, deadline: u64) -> Result<Option<Incoming>, Error<R::Error>> {
-        let filter = ReceiveFilter {
-            network: self.network,
-            client: None,
-        };
         loop {
             let peers = &*self.peers.as_mut();
             let group = self.group.as_ref();
-            let incoming = self.transport.receive(deadline, &filter, |header| {
+            let incoming = self.transport.receive(deadline, |header| {
                 if let Some(group) = group.filter(|_| header.client == SERVERS) {
                     return Some(group.context());
                 }

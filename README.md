@@ -14,12 +14,11 @@ Both sides need the same `NetworkId`, and each client has an id and a key of its
 // client, wifi started in station mode but not connected
 #[link_section = ".rtc.data"]
 static STATE: ClientState = ClientState::uninited();
+static FRAME_BUFFERS: [FrameBuffer; 2] = [const { FrameBuffer::new() }; 2];
+static FRAMES: FrameQueue = FrameQueue::new(&FRAME_BUFFERS);
 
-let filter = ReceiveFilter { network, client: Some(id) };
 let credentials = Credentials { network, client: id, key };
-let frame_buffers = (0..4).map(|_| FrameBuffer::new()).collect();
-let radio = EspRadio::start(filter, frame_buffers)?;
-let mut client = EspClient::new(radio, EspAes::default(), EspRandom, credentials, &STATE);
+let mut client = EspClient::new(EspRadio::start()?, EspAes::default(), EspRandom, credentials, &STATE, &FRAMES);
 
 if !client.is_channel_known() {
     client.scan(60)?;
@@ -32,12 +31,12 @@ if client.receive(&request, &mut response, 1_000)?.is_none() {
 
 ```rust
 // server, wifi started with an enabled station interface (also next to an access point)
-let filter = ReceiveFilter { network, client: None };
+static FRAME_BUFFERS: [FrameBuffer; 8] = [const { FrameBuffer::new() }; 8];
+static FRAMES: FrameQueue = FrameQueue::new(&FRAME_BUFFERS);
+
 let peers = vec![Peer::new(id, key)];
-let frame_buffers = (0..8).map(|_| FrameBuffer::new()).collect();
 let request_buffers = vec![RequestBuffer::new()];
-let radio = EspRadio::start(filter, frame_buffers)?;
-let mut server = EspServer::new(radio, EspAes::default(), EspRandom, network, peers, request_buffers);
+let mut server = EspServer::new(EspRadio::start()?, EspAes::default(), EspRandom, network, peers, request_buffers, &FRAMES);
 
 if let Some(request) = server.receive(&mut buffer, 500)? {
     // always present as long as there is a single server
@@ -50,9 +49,22 @@ if let Some(request) = server.receive(&mut buffer, 500)? {
 - [Several servers](#multiple-servers) can share the same clients.
 - A message has to fit into a single frame (`MAX_PAYLOAD_LEN`, 1439 bytes), it is never split.
 - `scan` tries all channels and is never started by the library itself.
-- Clients may send at the same time, e.g. while the server is still busy with another request. Nobody calls `Radio::receive` then, so each implementation of `Radio` has to queue the frames received in the meantime. `EspRadio` keeps them in the `FrameBuffer`s passed to `start`, and each repetition by the hardware needs one as well.
-- All memory for received messages is passed in at the start (about 1.5 kB per `FrameBuffer` and `RequestBuffer`), nothing is allocated per message.
+- All memory for received messages is [supplied by the caller](#receiving), nothing is allocated per message.
 - The feature `simulation` of `deep-connect` offers an in-memory radio and a software AES for tests.
+
+## Receiving
+
+A received frame passes two kinds of buffers, about 1.5 kB each:
+
+```
+thread of the wifi driver             | thread calling receive
+callback -> on_frame -> FrameQueue ---|--> decrypt, check -> RequestBuffer -> application
+```
+
+- `FrameQueue` with its `FrameBuffer`s keeps the frames arriving while nobody calls `receive`, e.g. because several clients send while the server is busy with another request. The wifi driver knows only a global callback, which passes each frame to `deep_connect::on_frame` and from there to the client or server created last.
+- `on_frame` never blocks and decrypts nothing. It only drops the frames of others and exact repetitions by the hardware of the sender, so a buffer is needed per message and not per transmission. `EspRadio` logs a warning if frames got lost because all buffers were in use.
+- `RequestBuffer`s keep the authentic requests while a [secondary server](#roles) waits for the response of the primary one. A single one is sufficient without a group.
+- Another driver has to implement `Radio`: call `on_frame` for each received frame and wake up `Radio::wait` if it returns `Delivery::Queued`.
 
 ## Frames
 
@@ -175,7 +187,7 @@ Up to 8 servers can share the same clients. They need the same `NetworkId`, the 
 ```rust
 // one per client, see below
 let request_buffers = peers.iter().map(|_| RequestBuffer::new()).collect();
-let mut server = EspServer::new(radio, EspAes::default(), EspRandom, network, peers, request_buffers)
+let mut server = EspServer::new(radio, EspAes::default(), EspRandom, network, peers, request_buffers, &FRAMES)
     .with_group(group_key);
 
 if let Some(request) = server.receive(&mut buffer, 500)? {

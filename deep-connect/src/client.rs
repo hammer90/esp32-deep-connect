@@ -2,7 +2,7 @@ use crate::{
     frame::{Context, Direction, Kind, MessageHeader, ReceiveFilter, BROADCAST},
     sequence::{Challenge, NO_CHALLENGE, NO_SESSION},
     transport::{Incoming, Outgoing, Transport},
-    BlockCipher, ClientState, Credentials, Error, MacAddress, Radio, Random,
+    BlockCipher, ClientState, Credentials, Error, FrameQueue, MacAddress, Radio, Random,
 };
 
 const CHANNELS: core::ops::RangeInclusive<u8> = 1..=13;
@@ -27,15 +27,23 @@ pub struct Client<'s, R, C, G> {
 }
 
 impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
+    /// # Panics
+    ///
+    /// If `frames` is already used by another client or server
     pub fn new(
         radio: R,
         cipher: C,
         random: G,
         credentials: Credentials,
         state: &'s ClientState,
+        frames: &'static FrameQueue,
     ) -> Self {
+        let filter = ReceiveFilter {
+            network: credentials.network,
+            client: Some(credentials.client),
+        };
         Self {
-            transport: Transport::new(radio, cipher, random),
+            transport: Transport::new(radio, cipher, random, filter, frames),
             credentials,
             state,
             tuned_to: None,
@@ -165,12 +173,8 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
         if session == NO_SESSION {
             return Ok(None);
         }
-        let filter = ReceiveFilter {
-            network: self.credentials.network,
-            client: Some(self.credentials.client),
-        };
         loop {
-            let incoming = self.transport.receive(deadline, &filter, |_| {
+            let incoming = self.transport.receive(deadline, |_| {
                 Some(Context {
                     key: &self.credentials.key,
                     direction: Direction::ToClient,
