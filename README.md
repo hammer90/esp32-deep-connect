@@ -64,8 +64,13 @@ They are not marked as `Protected Frame`: the wifi driver of ESP-IDF refuses to 
 A sniffer sees a valid data frame with an unknown EtherType and random content.
 
 Frames are sent to the MAC address of the station interface of the last known server, so the hardware repeats them until they are acknowledged.
-No acknowledgement arrives at the client although the server receives the frames (measured with ESP-IDF v5.5.5, the reason is unknown): a request is sent up to 32 times, which takes about 200 ms and delays `esp_wifi_stop`.
-So clients should use `EspRadio::with_max_transmissions`, a few blind repetitions are still useful against lost frames.
+Without an acknowledgement a frame is sent up to 32 times, which takes about 200 ms and delays `esp_wifi_stop`.
+
+Two options of `EspRadio` change that. Both rely on functions which are not part of the API of ESP-IDF (tested with v5.5.5):
+
+- `with_max_transmissions` limits the repetitions, meant for clients. It concerns the whole traffic of the wifi.
+- `with_acknowledgements` is meant for a [single server](#multiple-servers) which is connected to an access point: ESP-IDF limits the acknowledgements to the BSSID of this access point then, so the clients would repeat each request.
+  The check of the receiver address stays active: only frames sent to the MAC address of the station interface are acknowledged, the ones between other devices and broadcasts are not.
 
 ## Exchange
 
@@ -174,7 +179,7 @@ if let Some(request) = server.receive(&mut buffer, 500)? {
 let is_primary = server.role() == Role::Primary;
 ```
 
-All of them receive each request, no matter to which address it was sent, but only the primary one answers. The clients are not aware of the other servers: they accept the response of each server knowing their key and send the next request to the one which answered.
+All of them receive each request, no matter to which address it was sent, but only the primary one answers. They depend on the repetitions of a request to receive it reliably, so do not use `EspRadio::with_acknowledgements` in a group. The clients are not aware of the other servers: they accept the response of each server knowing their key and send the next request to the one which answered.
 The client id 0 is reserved for the frames between the servers.
 
 ### Beacons

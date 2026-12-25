@@ -36,8 +36,8 @@ extern "C" {
     fn ic_rx_disable_bssid_check(interface: wifi_interface_t);
 }
 
-/// The hardware only acknowledges what passes its filter. The driver limits that to the BSSID of
-/// the access point each time the station connects or scans.
+/// The driver limits the acknowledgements to the BSSID of the access point each time the station
+/// connects or scans. Only frames sent to the own MAC address are acknowledged in any case.
 fn acknowledge_any_bssid() {
     unsafe { ic_rx_disable_bssid_check(wifi_interface_t_WIFI_IF_STA) };
 }
@@ -106,6 +106,7 @@ pub fn last_transmission() -> Option<Transmission> {
 /// [`EspRadio::with_max_transmissions`].
 pub struct EspRadio {
     has_max_transmissions: bool,
+    is_acknowledging_any_bssid: bool,
     address: MacAddress,
     queue: Receiver<QueuedFrame>,
     start: Instant,
@@ -113,7 +114,7 @@ pub struct EspRadio {
 
 impl EspRadio {
     /// The wifi has to be started with an enabled station interface and must stay so until this is
-    /// dropped, the same applies to the default event loop.
+    /// dropped.
     pub fn start(filter: ReceiveFilter) -> Result<Self, EspError> {
         let (sender, queue) = sync_channel(RECEIVE_QUEUE_LEN);
         {
@@ -128,6 +129,7 @@ impl EspRadio {
         }
         let mut radio = Self {
             has_max_transmissions: false,
+            is_acknowledging_any_bssid: false,
             address: MacAddress::default(),
             queue,
             start: Instant::now(),
@@ -145,26 +147,43 @@ impl EspRadio {
             esp!(esp_wifi_set_promiscuous_filter(&data_frames))?;
             esp!(esp_wifi_set_promiscuous_rx_cb(Some(on_frame)))?;
             esp!(esp_wifi_register_80211_tx_cb(Some(on_sent)))?;
-            esp!(esp_event_handler_register(
-                WIFI_EVENT,
-                ESP_EVENT_ANY_ID,
-                Some(on_wifi_event),
-                ptr::null_mut()
-            ))?;
         }
-        acknowledge_any_bssid();
         resume_receiving()?;
         Ok(radio)
     }
 
     /// Limits how often a frame is sent as long as it is not acknowledged, by default up to 32
-    /// times, which takes about 200 ms.
+    /// times, which takes about 200 ms. Relies on a function which is not part of the API of
+    /// ESP-IDF, tested with v5.5.5.
     ///
     /// Concerns the whole traffic of the wifi until this is dropped, so better do not use it next
     /// to an access point or a connected station.
     pub fn with_max_transmissions(mut self, count: u8) -> Result<Self, EspError> {
         set_max_transmissions(count)?;
         self.has_max_transmissions = true;
+        Ok(self)
+    }
+
+    /// Lets the hardware acknowledge the frames sent to the station interface even if it is
+    /// connected to an access point, so clients do not repeat them. A station which is not
+    /// connected does that anyway.
+    ///
+    /// Better do not use it for a group of servers: the other ones do not get a second chance to
+    /// receive an acknowledged frame.
+    ///
+    /// Needs the default event loop and relies on a function which is not part of the API of
+    /// ESP-IDF, tested with v5.5.5.
+    pub fn with_acknowledgements(mut self) -> Result<Self, EspError> {
+        esp!(unsafe {
+            esp_event_handler_register(
+                WIFI_EVENT,
+                ESP_EVENT_ANY_ID,
+                Some(on_wifi_event),
+                ptr::null_mut(),
+            )
+        })?;
+        self.is_acknowledging_any_bssid = true;
+        acknowledge_any_bssid();
         Ok(self)
     }
 }
@@ -185,10 +204,12 @@ impl Drop for EspRadio {
                 warn!("failed to restore the maximum of transmissions: {}", e);
             }
         }
-        unsafe {
-            esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, Some(on_wifi_event));
-            esp_wifi_set_promiscuous_rx_cb(None);
+        if self.is_acknowledging_any_bssid {
+            unsafe {
+                esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, Some(on_wifi_event))
+            };
         }
+        unsafe { esp_wifi_set_promiscuous_rx_cb(None) };
         set_sink(None);
     }
 }
