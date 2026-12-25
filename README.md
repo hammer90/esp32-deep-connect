@@ -63,7 +63,9 @@ The BSSID is a locally administered address, so other stations and access points
 They are not marked as `Protected Frame`: the wifi driver of ESP-IDF refuses to send those (`unsupport crypto frame`).
 A sniffer sees a valid data frame with an unknown EtherType and random content.
 
-Frames are sent to the MAC address of the station interface of the last known server, so the hardware should acknowledge and repeat them.
+Frames are sent to the MAC address of the station interface of the last known server, so the hardware repeats them until they are acknowledged.
+No acknowledgement arrives at the client although the server receives the frames (measured with ESP-IDF v5.5.5, the reason is unknown): a request is sent up to 32 times, which takes about 200 ms and delays `esp_wifi_stop`.
+So clients should use `EspRadio::with_max_transmissions`, a few blind repetitions are still useful against lost frames.
 
 ## Exchange
 

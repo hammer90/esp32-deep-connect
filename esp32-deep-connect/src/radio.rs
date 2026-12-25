@@ -1,5 +1,5 @@
 use std::{
-    ffi::c_void,
+    ffi::{c_int, c_void},
     slice,
     sync::{
         mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender},
@@ -11,7 +11,7 @@ use std::{
 
 use deep_connect::{MacAddress, Radio, ReceiveFilter, ReceivedFrame};
 use esp_idf_sys::{
-    esp, esp_80211_tx_info_t, esp_wifi_80211_tx, esp_wifi_get_channel, esp_wifi_get_mac,
+    esp, esp_80211_tx_info_t, esp_err_t, esp_wifi_80211_tx, esp_wifi_get_channel, esp_wifi_get_mac,
     esp_wifi_register_80211_tx_cb, esp_wifi_set_channel, esp_wifi_set_promiscuous,
     esp_wifi_set_promiscuous_filter, esp_wifi_set_promiscuous_rx_cb, esp_wifi_set_ps,
     wifi_interface_t_WIFI_IF_STA, wifi_promiscuous_filter_t, wifi_promiscuous_pkt_t,
@@ -24,7 +24,18 @@ use log::warn;
 
 const FRAME_CHECK_SEQUENCE_LEN: usize = 4;
 const RECEIVE_QUEUE_LEN: usize = 8;
-const SEND_TRIES: usize = 5;
+const QUEUE_TRIES: usize = 5;
+/// Set by `lmacInit` of ESP-IDF v5.5.5
+const DEFAULT_TRANSMISSIONS: u8 = 32;
+
+extern "C" {
+    /// Part of libpp.a without being declared in any header of ESP-IDF
+    fn esp_wifi_internal_set_retry_counter(short_frames: c_int, long_frames: c_int) -> esp_err_t;
+}
+
+fn set_max_transmissions(count: u8) -> Result<(), EspError> {
+    esp!(unsafe { esp_wifi_internal_set_retry_counter(count.into(), count.into()) })
+}
 
 struct QueuedFrame {
     data: Vec<u8>,
@@ -76,9 +87,10 @@ pub fn last_transmission() -> Option<Transmission> {
 /// Sends and receives raw frames next to the regular usage of the station and access point
 /// interfaces, only one instance can exist at a time.
 ///
-/// Uses the MAC address of the station interface, so the hardware acknowledges the frames sent to
-/// it and repeats the ones which are not acknowledged by the receiver.
+/// The hardware repeats each frame which is not acknowledged by the receiver, see
+/// [`EspRadio::with_max_transmissions`].
 pub struct EspRadio {
+    has_max_transmissions: bool,
     address: MacAddress,
     queue: Receiver<QueuedFrame>,
     start: Instant,
@@ -100,6 +112,7 @@ impl EspRadio {
             });
         }
         let mut radio = Self {
+            has_max_transmissions: false,
             address: MacAddress::default(),
             queue,
             start: Instant::now(),
@@ -121,6 +134,17 @@ impl EspRadio {
         resume_receiving()?;
         Ok(radio)
     }
+
+    /// Limits how often a frame is sent as long as it is not acknowledged, by default up to 32
+    /// times, which takes about 200 ms.
+    ///
+    /// Concerns the whole traffic of the wifi until this is dropped, so better do not use it next
+    /// to an access point or a connected station.
+    pub fn with_max_transmissions(mut self, count: u8) -> Result<Self, EspError> {
+        set_max_transmissions(count)?;
+        self.has_max_transmissions = true;
+        Ok(self)
+    }
 }
 
 /// Call this after changing the mode of the wifi while an [`EspRadio`] exists, e.g. to enable the
@@ -133,6 +157,11 @@ impl Drop for EspRadio {
     fn drop(&mut self) {
         if let Err(e) = esp!(unsafe { esp_wifi_set_promiscuous(false) }) {
             warn!("failed to stop receiving raw frames: {}", e);
+        }
+        if self.has_max_transmissions {
+            if let Err(e) = set_max_transmissions(DEFAULT_TRANSMISSIONS) {
+                warn!("failed to restore the maximum of transmissions: {}", e);
+            }
         }
         unsafe { esp_wifi_set_promiscuous_rx_cb(None) };
         set_sink(None);
@@ -161,7 +190,7 @@ impl Radio for EspRadio {
         const USE_SEQUENCE_NUMBER_OF_DRIVER: bool = true;
 
         let mut result = Ok(());
-        for _ in 0..SEND_TRIES {
+        for _ in 0..QUEUE_TRIES {
             transmissions().started = Some(Instant::now());
             result = esp!(unsafe {
                 esp_wifi_80211_tx(
