@@ -1,6 +1,6 @@
 use crate::{
     frame::{Context, Direction, Kind, MessageHeader, ReceiveFilter, BROADCAST},
-    group::{Group, MAX_BEACON_LEN, SERVERS},
+    group::{Group, OtherServer, MAX_BEACON_LEN, SERVERS},
     peer::Freshness,
     pending::{PendingRequests, RequestBuffer},
     sequence::{Challenge, Sequence, Session, NO_CHALLENGE},
@@ -110,6 +110,26 @@ where
     /// group.
     pub fn role(&self) -> Role {
         self.group.as_ref().map_or(Role::Primary, Group::role)
+    }
+
+    /// Tells the other servers of the group something about this one with each of its beacons, e.g.
+    /// how to reach it by other means. Replaces the previous announcement, does nothing without a
+    /// group.
+    ///
+    /// Fails if it is longer than [`MAX_ANNOUNCEMENT_LEN`](crate::MAX_ANNOUNCEMENT_LEN).
+    pub fn announce(&mut self, announcement: &[u8]) -> Result<(), Error<R::Error>> {
+        let group = self.group.as_mut();
+        if group.is_none_or(|group| group.announce(announcement)) {
+            Ok(())
+        } else {
+            Err(Error::PayloadTooLong)
+        }
+    }
+
+    /// The other servers of the group heard within the last seconds
+    pub fn other_servers(&self) -> impl Iterator<Item = OtherServer<'_>> {
+        let now = self.transport.radio.now_ms();
+        self.group.iter().flat_map(move |group| group.others(now))
     }
 
     /// Waits for the next request and copies it to `request`. Scans and unproven requests are

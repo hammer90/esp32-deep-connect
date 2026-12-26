@@ -13,6 +13,9 @@ use crate::{
 /// Servers which can share the same clients
 pub const MAX_SERVERS: usize = 8;
 
+/// Longest announcement of a server, see [`Server::announce`](crate::Server::announce)
+pub const MAX_ANNOUNCEMENT_LEN: usize = 32;
+
 /// Client id of the frames exchanged between servers, can't be used by a client then
 pub(crate) const SERVERS: u8 = 0;
 
@@ -32,8 +35,11 @@ const MAX_PEERS_PER_BEACON: usize = 16;
 const PEER_LEN: usize = 1 + PeerState::LEN;
 const TOKEN_LEN: usize = 8;
 const ANSWERS: usize = 1 + TOKEN_LEN + 1;
-pub(crate) const MAX_BEACON_LEN: usize =
-    ANSWERS + (MAX_SERVERS - 1) * TOKEN_LEN + MAX_PEERS_PER_BEACON * PEER_LEN;
+pub(crate) const MAX_BEACON_LEN: usize = ANSWERS
+    + (MAX_SERVERS - 1) * TOKEN_LEN
+    + 1
+    + MAX_ANNOUNCEMENT_LEN
+    + MAX_PEERS_PER_BEACON * PEER_LEN;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Role {
@@ -43,9 +49,47 @@ pub enum Role {
     Secondary,
 }
 
+/// Another server of the group which was heard recently
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct OtherServer<'a> {
+    pub address: MacAddress,
+    pub role: Role,
+    /// Empty unless it called [`Server::announce`](crate::Server::announce)
+    pub announcement: &'a [u8],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Announcement {
+    data: [u8; MAX_ANNOUNCEMENT_LEN],
+    len: usize,
+}
+
+impl Announcement {
+    const EMPTY: Self = Self {
+        data: [0; MAX_ANNOUNCEMENT_LEN],
+        len: 0,
+    };
+
+    fn new(announcement: &[u8]) -> Option<Self> {
+        let mut data = [0; MAX_ANNOUNCEMENT_LEN];
+        data.get_mut(..announcement.len())?
+            .copy_from_slice(announcement);
+        Some(Self {
+            data,
+            len: announcement.len(),
+        })
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Member {
     address: MacAddress,
+    role: Role,
+    announcement: Announcement,
     last: Sequence,
     /// Has to be answered to prove our own session
     challenge: Challenge,
@@ -56,6 +100,8 @@ struct Member {
 
 const VACANT: Member = Member {
     address: [0; 6],
+    role: Role::Secondary,
+    announcement: Announcement::EMPTY,
     last: Sequence::uninited(),
     challenge: NO_CHALLENGE,
     proven_by: NO_CHALLENGE,
@@ -76,6 +122,7 @@ pub(crate) struct Group {
     key: Key,
     own_address: MacAddress,
     challenge: Challenge,
+    announcement: Announcement,
     members: [Member; MAX_SERVERS - 1],
     /// Number of beacons sent as primary server, but limited. A server which just became the
     /// primary one gives way to an established one.
@@ -91,6 +138,7 @@ impl Group {
             key,
             own_address,
             challenge: random_token(random),
+            announcement: Announcement::EMPTY,
             members: [VACANT; MAX_SERVERS - 1],
             seniority: SECONDARY,
             primary_heard_at: now,
@@ -108,10 +156,27 @@ impl Group {
     }
 
     pub fn role(&self) -> Role {
-        match self.seniority {
-            SECONDARY => Role::Secondary,
-            _ => Role::Primary,
+        role_of(self.seniority)
+    }
+
+    /// Returns whether it fits into a beacon, the previous one is kept if not
+    pub fn announce(&mut self, announcement: &[u8]) -> bool {
+        let announcement = Announcement::new(announcement);
+        if let Some(announcement) = announcement {
+            self.announcement = announcement;
         }
+        announcement.is_some()
+    }
+
+    pub fn others(&self, now: u64) -> impl Iterator<Item = OtherServer<'_>> {
+        self.members
+            .iter()
+            .filter(move |member| member.is_alive(now))
+            .map(|member| OtherServer {
+                address: member.address,
+                role: member.role,
+                announcement: member.announcement.as_bytes(),
+            })
     }
 
     pub fn contains(&self, address: MacAddress) -> bool {
@@ -185,6 +250,11 @@ impl Group {
             beacon[len..len + TOKEN_LEN].copy_from_slice(&member.challenge);
             len += TOKEN_LEN;
         }
+        let announcement = self.announcement.as_bytes();
+        beacon[len] = announcement.len() as u8;
+        len += 1;
+        beacon[len..len + announcement.len()].copy_from_slice(announcement);
+        len += announcement.len();
         for peer in peers {
             beacon[len] = peer.client;
             beacon[len + 1..len + PEER_LEN].copy_from_slice(&peer.state.to_bytes());
@@ -219,7 +289,11 @@ impl Group {
     ) -> Option<&'b [u8]> {
         let (&[seniority, ref challenge @ .., answer_count], remaining) =
             beacon.split_first_chunk::<ANSWERS>()?;
-        let (answers, peers) = remaining.split_at_checked(usize::from(answer_count) * TOKEN_LEN)?;
+        let (answers, remaining) =
+            remaining.split_at_checked(usize::from(answer_count) * TOKEN_LEN)?;
+        let (&announcement_len, remaining) = remaining.split_first()?;
+        let (announcement, peers) = remaining.split_at_checked(usize::from(announcement_len))?;
+        let announcement = Announcement::new(announcement)?;
 
         let own_challenge = self.challenge;
         let index = self.index_of(header.sender, random);
@@ -244,6 +318,8 @@ impl Group {
         }
         member.last = header.sequence;
         member.heard_at = now;
+        member.role = role_of(seniority);
+        member.announcement = announcement;
 
         if seniority != SECONDARY {
             self.hear_primary(seniority, header.sender, now);
@@ -280,5 +356,12 @@ impl Group {
         }
         self.members[index] = Member { address, ..VACANT };
         index
+    }
+}
+
+fn role_of(seniority: u8) -> Role {
+    match seniority {
+        SECONDARY => Role::Secondary,
+        _ => Role::Primary,
     }
 }

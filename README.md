@@ -257,11 +257,29 @@ The client id 0 is reserved for the frames between the servers.
 Each server broadcasts an encrypted `Beacon` per second (and before each challenge) with
 
 - its role and for how long it is the primary server
+- the [announcement](#announcements) of the application, if any
 - a random challenge of its own and the last ones of the other servers. The beacons of a server are trusted as soon as it repeated the challenge of the receiver, so recorded ones are ignored.
 - the last session, counter and pending challenge of up to 16 clients, further clients follow with the next beacon
 
 So a client has to answer the challenge of the primary server only, the other ones know it as well. A server which starts late or again learns the sessions within a few seconds.
-There is no transfer of missed requests: what a server did not receive on its own is lost for this server.
+There is no transfer of missed requests: what a server did not receive on its own is lost for this server. An application which needs them has to exchange them by other means, see below.
+All servers of a group need the same version of this library, the format of the beacons is not negotiated.
+
+### Announcements
+
+The servers can tell each other up to 32 bytes (`MAX_ANNOUNCEMENT_LEN`) which are not interpreted by the library, e.g. an IP address for everything too bulky for raw frames. So the application does not need a list of all servers:
+
+```rust
+server.announce(&address)?;
+// up to date as long as receive is called regularly
+let primary = server.other_servers().find(|other| other.role == Role::Primary);
+if let Some(primary) = primary {
+    connect(primary.announcement);
+}
+```
+
+- An announcement is part of each beacon, so it arrives within a second or two and can be replaced at any time. There is no confirmation.
+- `other_servers` returns the ones heard within the last 10 s, together with their address, role and announcement (empty if there is none). Like the rest of a beacon it is encrypted and only accepted from a proven session.
 
 ### Roles
 

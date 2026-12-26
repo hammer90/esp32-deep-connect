@@ -11,7 +11,7 @@ use std::{
 use common::*;
 use deep_connect::{
     simulation::{frame_queue, Air, SoftwareAes, TestRandom},
-    ClientState, Key, MacAddress, Peer, Server,
+    ClientState, Error, Key, MacAddress, Peer, Role, Server, MAX_ANNOUNCEMENT_LEN,
 };
 
 const SPEED: u32 = 20;
@@ -439,6 +439,74 @@ fn recorded_frames_do_not_convince_a_restarted_server() {
     });
 
     assert!(restarted.stop().is_empty());
+}
+
+fn receive_until(server: &mut TestServer, mut condition: impl FnMut(&TestServer) -> bool) {
+    let start = Instant::now();
+    while !condition(server) {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(server.receive(&mut [0; 8], 100).unwrap().is_none());
+    }
+}
+
+fn announcement_of_primary(server: &TestServer) -> Option<Vec<u8>> {
+    server
+        .other_servers()
+        .find(|other| other.role == Role::Primary)
+        .map(|primary| primary.announcement.to_vec())
+}
+
+#[test]
+fn announcement_reaches_the_other_servers() {
+    let air = Air::accelerated(SPEED);
+    let longest = [42; MAX_ANNOUNCEMENT_LEN];
+    let mut announcing = server_on(&air, 1, CHANNEL);
+    announcing.announce(&longest).unwrap();
+    assert_eq!(announcing.announce(&[1; 33]), Err(Error::PayloadTooLong));
+    let primary = EchoServer::spawn(announcing);
+    wait_until("no primary server", || primary.is_primary());
+    let mut secondary = server_on(&air, 2, CHANNEL);
+    assert_eq!(secondary.other_servers().count(), 0);
+
+    receive_until(&mut secondary, |server| {
+        announcement_of_primary(server).as_deref() == Some(&longest)
+    });
+
+    let others: Vec<_> = secondary.other_servers().collect();
+    assert_eq!(others.len(), 1);
+    assert_eq!(others[0].address, address(1));
+
+    primary.stop();
+    receive_until(&mut secondary, |server| server.other_servers().count() == 0);
+}
+
+#[test]
+fn announcement_can_be_replaced_and_does_not_affect_the_clients() {
+    let air = Air::accelerated(SPEED);
+    let primary = start(&air, 1);
+    wait_until("no primary server", || primary.is_primary());
+    let mut announcing = server_on(&air, 2, CHANNEL);
+    let mut observer = server_on(&air, 3, CHANNEL);
+    let state = ClientState::uninited();
+    connect(&air, &state);
+
+    for announcement in [b"first".as_slice(), b"", b"another one"] {
+        announcing.announce(announcement).unwrap();
+        receive_until(&mut observer, |observer| {
+            announcing.receive(&mut [0; 8], 100).unwrap();
+            let mut others = observer.other_servers();
+            others.any(|other| other.address == address(2) && other.announcement == announcement)
+        });
+    }
+
+    primary.stop();
+    drop(observer);
+    let successor = EchoServer::spawn(announcing);
+    assert_eq!(
+        exchange(&mut wake_up(&air, &state), b"abc"),
+        Some(b"cba".to_vec())
+    );
+    assert_eq!(successor.stop(), [b"abc"]);
 }
 
 #[test]

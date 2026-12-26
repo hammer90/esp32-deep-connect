@@ -12,7 +12,8 @@ pub enum Error<E> {
     Radio(E),
     /// A successful scan is needed first
     UnknownChannel,
-    /// Longer than [`MAX_PAYLOAD_LEN`]
+    /// Longer than [`MAX_PAYLOAD_LEN`], or [`MAX_ANNOUNCEMENT_LEN`](crate::MAX_ANNOUNCEMENT_LEN)
+    /// for an announcement
     PayloadTooLong,
 }
 
