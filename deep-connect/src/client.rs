@@ -11,6 +11,8 @@ const CHANNELS: core::ops::RangeInclusive<u8> = 1..=13;
 pub struct Response {
     pub len: usize,
     pub rssi: i8,
+    /// Not the last one, see [`Server::respond_partially`](crate::Server::respond_partially)
+    pub is_partial: bool,
 }
 
 /// Sends requests on the last known channel and waits for their responses.
@@ -69,6 +71,8 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
     /// A server which does not know the session of this client, e.g. after a restart of one of
     /// them, asks for a proof that the request is not a replay, `request` is sent again then.
     /// A response not fitting into `response` is dropped.
+    ///
+    /// After a [partial](Response::is_partial) response call it again for the next one.
     pub fn receive(
         &mut self,
         request: &[u8],
@@ -84,8 +88,13 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
                         self.send(request)?;
                     }
                 }
-                Kind::Response => {
-                    self.settle(&incoming);
+                kind @ (Kind::Response | Kind::PartialResponse) => {
+                    let is_partial = kind == Kind::PartialResponse;
+                    if is_partial {
+                        self.forget_requests_before(&incoming);
+                    } else {
+                        self.settle(&incoming);
+                    }
                     if let Some(channel) = self.state.channel() {
                         // another server might have taken over
                         self.state.set_server(channel, incoming.header.sender);
@@ -98,6 +107,7 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
                     return Ok(Some(Response {
                         len: payload.len(),
                         rssi: incoming.rssi,
+                        is_partial,
                     }));
                 }
                 Kind::Hello | Kind::Request | Kind::Beacon => {}
@@ -189,7 +199,13 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
     }
 
     fn settle(&mut self, incoming: &Incoming) {
-        self.oldest_pending = incoming.message.answered_counter().saturating_add(1);
+        self.forget_requests_before(incoming);
+        self.oldest_pending = self.oldest_pending.saturating_add(1);
+    }
+
+    /// Keeps the request answered by `incoming` pending, but none of the earlier ones
+    fn forget_requests_before(&mut self, incoming: &Incoming) {
+        self.oldest_pending = incoming.message.answered_counter();
         self.challenge = NO_CHALLENGE;
     }
 

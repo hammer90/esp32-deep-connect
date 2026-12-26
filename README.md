@@ -39,13 +39,14 @@ let request_buffers = vec![RequestBuffer::new()];
 let mut server = EspServer::new(EspRadio::start()?, EspAes::default(), EspRandom, network, peers, request_buffers, &FRAMES);
 
 if let Some(request) = server.receive(&mut buffer, 500)? {
-    // always present as long as there is a single server
+    // ties the answer to this request, always present as long as there is a single server
     if let Some(reply_to) = request.reply_to {
         server.respond(reply_to, b"answer")?;
     }
 }
 ```
 
+- Each response [belongs to a request](#requests-and-their-responses), a server can't send anything on its own.
 - [Several servers](#multiple-servers) can share the same clients.
 - A message has to fit into a single frame (`MAX_PAYLOAD_LEN`, 1439 bytes), it is never split.
 - `scan` tries all channels and is never started by the library itself.
@@ -109,7 +110,7 @@ Two options of `EspRadio` change that. Both rely on functions which are not part
 
 ## Exchange
 
-There are four kinds of messages between client and server, all of them encrypted and authenticated with the key of the client:
+There are five kinds of messages between client and server, all of them encrypted and authenticated with the key of the client:
 
 | kind     | direction | reference                | payload                            |
 |----------|-----------|--------------------------|------------------------------------|
@@ -117,14 +118,46 @@ There are four kinds of messages between client and server, all of them encrypte
 | Welcome  | to client | counter of the request   | channel of the server, challenge   |
 | Request  | to server | challenge, if any        | request of the application         |
 | Response | to client | counter of the request   | response of the application        |
+| PartialResponse | to client | counter of the request | one of several responses, a Response follows |
 
-Usually only the last two are needed (see [below](#beacons) for the `Beacon` between several servers):
+Usually only Request and Response are needed (see [below](#beacons) for the `Beacon` between several servers):
 
 ```
 client                      server
   | -------- Request -------> |   on the last known channel
   | <------- Response ------- |
 ```
+
+### Requests and their responses
+
+A response always belongs to exactly one request, there are no messages initiated by the server. The connection between them is the counter of the request, which is unique within the session of the client:
+
+```
+client                                      server
+  | -- Request, session S, counter 42 ----> |   receive returns the payload and a ReplyTo:
+  |                                         |   client id, address, session S, counter 42
+  | <- Response, reference 42 ------------- |   respond(reply_to, ..)
+```
+
+- On the server `Server::receive` returns a `ReplyTo` along with each request. It is the context of the request and has to be passed to `Server::respond`, which takes the receiver, the key and the reference of the response from it. The server itself does not remember which requests are still unanswered, so the application may answer later or in another order, or drop the `ReplyTo` to not answer at all.
+- `respond` consumes the `ReplyTo`, so a request can't be answered twice by accident. See [below](#several-responses) for more than one response.
+- The response is encrypted and authenticated together with the session of the client, and contains the counter as reference. So it can't be used for another client, session or request.
+- On the client there is no such context: `Client::receive` accepts the response to any request sent by this instance which is not settled yet. A response settles its request and all earlier ones, further responses to them are dropped. If a request is sent again, the late response to the first try is therefore accepted as well.
+- `reply_to` is only missing if there are [several servers](#multiple-servers) and another one answers.
+
+### Several responses
+
+A server can answer a request with more than one frame, e.g. to deliver bulky data in blocks: `Server::respond_partially` for all but the last one, which only borrows the `ReplyTo`, and `Server::respond` for the last one. All of them refer to the same request.
+
+```
+client                      server
+  | -------- Request -------> |
+  | <--- PartialResponse ---- |   Response::is_partial is set, call receive again
+  | <--- PartialResponse ---- |
+  | <------- Response ------- |   settles the request
+```
+
+There is neither a number nor an acknowledgement or a flow control: each response stands on its own and might get lost. The application has to recognize them by their content and ask again for the missing ones. As the client has to receive them one right after the other, its `FrameQueue` needs a buffer for each of them.
 
 ### Scan
 
@@ -193,7 +226,7 @@ A client does not listen for beacons instead of sending a `Hello`, because it wo
 - AES-256-CCM with a static key per client, 13 byte nonce and 8 byte tag like WPA2. The addresses are authenticated as well.
 - The nonce consists of direction, session and counter. The session is chosen randomly after each loss of `ClientState` (or restart of the server), so a nonce is never used twice. `ClientState` must not be restored from an outdated copy.
 - Requests: the server accepts only increasing counters within the known session. An unknown session has to be proven by a [challenge](#challenge) which can be used once, so a restart of either side costs one more round trip.
-- Responses: bound to session and counter of the request and accepted once by the `Client` instance which sent it.
+- Responses: bound to session and counter of the request and accepted once by the `Client` instance which sent it. A `PartialResponse` can be replayed as long as the last response to the same request is missing.
 - Not covered: there is no forward secrecy, whoever knows a key can also decrypt recorded messages. Client id, length and time of the messages are visible, and jamming is always possible.
 
 ## Multiple servers

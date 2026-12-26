@@ -52,6 +52,7 @@ pub(crate) enum Kind {
     Welcome = 3,
     Response = 4,
     Beacon = 5,
+    PartialResponse = 6,
 }
 
 impl Kind {
@@ -62,6 +63,7 @@ impl Kind {
             Self::Welcome,
             Self::Response,
             Self::Beacon,
+            Self::PartialResponse,
         ]
         .into_iter()
         .find(|kind| *kind as u8 == byte)

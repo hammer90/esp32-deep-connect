@@ -17,16 +17,20 @@ impl EchoServer {
     }
 
     fn start_with_key(air: &Air, key: Key) -> Self {
-        Self::spawn(Server::new(
-            air.radio(SERVER, SERVER_CHANNEL),
-            SoftwareAes,
-            TestRandom,
-            NETWORK,
-            vec![Peer::new(6, Key::new([6; 32])), Peer::new(7, key)],
-            request_buffers(1),
-            frame_queue(FRAME_BUFFERS),
-        ))
+        Self::spawn(server(air, key))
     }
+}
+
+fn server(air: &Air, key: Key) -> TestServer {
+    Server::new(
+        air.radio(SERVER, SERVER_CHANNEL),
+        SoftwareAes,
+        TestRandom,
+        NETWORK,
+        vec![Peer::new(6, Key::new([6; 32])), Peer::new(7, key)],
+        request_buffers(1),
+        frame_queue(FRAME_BUFFERS),
+    )
 }
 
 fn exchange(client: &mut TestClient, request: &[u8]) -> Option<Vec<u8>> {
@@ -284,4 +288,65 @@ fn nonces_are_never_reused() {
     for frame in air.log() {
         assert!(nonces.insert((frame.sender, frame.data[32..44].to_vec())));
     }
+}
+
+const PARTS: [&[u8]; 3] = [b"a", b"bb", b"ccc"];
+
+/// Answers a single request with all `PARTS`
+fn respond_with_parts(air: &Air) -> thread::JoinHandle<()> {
+    let mut server = server(air, KEY);
+    thread::spawn(move || {
+        let mut buffer = [0; MAX_PAYLOAD_LEN];
+        let request = server.receive(&mut buffer, 5_000).unwrap().unwrap();
+        let reply_to = request.reply_to.unwrap();
+        let (last, others) = PARTS.split_last().unwrap();
+        for part in others {
+            server.respond_partially(&reply_to, part).unwrap();
+        }
+        server.respond(reply_to, last).unwrap();
+    })
+}
+
+fn receive_part(client: &mut TestClient) -> Option<(Vec<u8>, bool)> {
+    let mut buffer = [0; MAX_PAYLOAD_LEN];
+    let response = client.receive(b"abc", &mut buffer, TIMEOUT_MS).unwrap()?;
+    Some((buffer[..response.len].to_vec(), response.is_partial))
+}
+
+#[test]
+fn request_is_pending_until_the_last_response() {
+    let air = Air::default();
+    let server = respond_with_parts(&air);
+    let state = ClientState::uninited();
+    let mut client = wake_up(&air, &state);
+    client.scan(DWELL_MS).unwrap();
+
+    client.send(b"abc").unwrap();
+
+    assert_eq!(receive_part(&mut client), Some((b"a".to_vec(), true)));
+    assert_eq!(receive_part(&mut client), Some((b"bb".to_vec(), true)));
+    assert_eq!(receive_part(&mut client), Some((b"ccc".to_vec(), false)));
+    server.join().unwrap();
+
+    for frame in sent_by(&air.log(), SERVER) {
+        air.inject(SERVER_CHANNEL, &frame.data);
+    }
+    assert_eq!(receive_part(&mut client), None);
+}
+
+#[test]
+fn later_request_keeps_the_partially_answered_one_pending() {
+    let air = Air::default();
+    let server = respond_with_parts(&air);
+    let state = ClientState::uninited();
+    let mut client = wake_up(&air, &state);
+    client.scan(DWELL_MS).unwrap();
+
+    client.send(b"abc").unwrap();
+    server.join().unwrap();
+    assert_eq!(receive_part(&mut client), Some((b"a".to_vec(), true)));
+    client.send(b"def").unwrap();
+
+    assert_eq!(receive_part(&mut client), Some((b"bb".to_vec(), true)));
+    assert_eq!(receive_part(&mut client), Some((b"ccc".to_vec(), false)));
 }

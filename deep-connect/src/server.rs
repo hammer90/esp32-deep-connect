@@ -8,7 +8,11 @@ use crate::{
     BlockCipher, Error, FrameQueue, Key, MacAddress, NetworkId, Peer, Radio, Random, Role,
 };
 
-/// Needed to answer a request, can only be used once
+/// Ties a response to its request: contains the client, its address and the session and counter of
+/// the request, which the client uses to recognize the response.
+///
+/// Returned by [`Server::receive`] and consumed by [`Server::respond`], as a request has a single
+/// (last) response. Drop it to leave the request unanswered.
 #[derive(Debug)]
 pub struct ReplyTo {
     pub(crate) client: u8,
@@ -33,7 +37,8 @@ pub struct Request {
     pub client: u8,
     pub len: usize,
     pub rssi: i8,
-    /// `None` if the answer is up to another server of the group
+    /// Has to be passed to [`Server::respond`] to answer this request, `None` if the answer is up to
+    /// another server of the group
     pub reply_to: Option<ReplyTo>,
 }
 
@@ -143,6 +148,19 @@ where
         }
     }
 
+    /// Sends one of several independent responses to the same request, the last one has to be sent
+    /// with [`Server::respond`]. Each of them might get lost, and they are not numbered: it is up to
+    /// the application to recognize missing or repeated ones by their content.
+    pub fn respond_partially(
+        &mut self,
+        reply_to: &ReplyTo,
+        response: &[u8],
+    ) -> Result<(), Error<R::Error>> {
+        self.transmit(reply_to, Kind::PartialResponse, response)
+    }
+
+    /// Answers the request `reply_to` was returned with, there is no other way to reach a client.
+    /// Nothing tells whether the response arrived, the client has to repeat its request if not.
     pub fn respond(&mut self, reply_to: ReplyTo, response: &[u8]) -> Result<(), Error<R::Error>> {
         self.transmit(&reply_to, Kind::Response, response)
     }
@@ -159,7 +177,10 @@ where
             .as_ref()
             .map_or(now, |group| group.answer_at(now));
         if incoming.direction == Direction::ToClient {
-            if incoming.message.kind == Kind::Response {
+            if matches!(
+                incoming.message.kind,
+                Kind::Response | Kind::PartialResponse
+            ) {
                 let counter = incoming.message.answered_counter();
                 self.pending
                     .settle(incoming.header.client, counter, answer_at);
