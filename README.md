@@ -247,4 +247,4 @@ There is no transfer of missed requests: what a server did not receive on its ow
 cd deep-connect && cargo test
 ```
 
-The ESP32 part has no automated tests. It is in use with a single server, a group of servers and several instances on one device are only tested in the simulation so far.
+The ESP32 part has no automated tests. It is in use with a single server, a group of servers is only tested in the simulation so far.
