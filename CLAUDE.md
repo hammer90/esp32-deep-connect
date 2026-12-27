@@ -63,6 +63,8 @@ The README describes the frame format, the exchange, the security properties and
 
 ### Tests
 
+Clients and servers are not updated at the same moment, so the content of the frames is pinned by unit tests with literal bytes (`frame.rs`, `peer.rs`, `beacon_format` in `group.rs`). Both sides of the simulation always run the same version and do not notice a breaking change. Extend these tests with each addition to the frames; if one of them has to be changed, the change is a breaking one.
+
 `simulation.rs` offers `Air`, the medium shared by all `SimulatedRadio`s: it can lose, repeat, record and inject frames. `Air::accelerated` lets the time pass faster, so tests of a group do not wait for the real timeouts of several seconds. `tests/common/mod.rs` contains the `EchoServer`, which runs a server in a thread of its own.
 
 `tests/global_callback.rs` is the only one using the real `on_frame`. Its list of queues is global, so each test there needs a `NetworkId` of its own.

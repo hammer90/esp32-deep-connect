@@ -133,10 +133,14 @@ mod test {
     }
 
     #[test]
-    fn bytes_restore_the_state() {
+    fn bytes_never_change() {
         let state = state(0x01020304, 5, 0x06070809, 10);
+        let bytes = [
+            1, 2, 3, 4, 6, 7, 8, 9, 5, 5, 5, 5, 5, 5, 5, 5, 10, 10, 10, 10, 10, 10, 10, 10,
+        ];
 
-        assert_eq!(PeerState::from_bytes(&state.to_bytes()), state);
+        assert_eq!(state.to_bytes(), bytes);
+        assert_eq!(PeerState::from_bytes(&bytes), state);
     }
 
     #[test]

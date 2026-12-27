@@ -327,6 +327,41 @@ mod test {
         assert_eq!(&frame[payload], b"payload");
     }
 
+    /// Calculated by another implementation, as clients and servers with other versions rely on it
+    #[test]
+    fn beacon_frame_never_changes() {
+        #[rustfmt::skip]
+        let expected = [
+            0x08, 0x00, 0x00, 0x00,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+            0x02, 0x01, 0x02, 0x03, 0x04, 0x00,
+            0x00, 0x00,
+            0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0xb5,
+            0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+            0x00, 0x00, 0x00, 0x05,
+            0x84, 0x81, 0x5f, 0xbc, 0xbd, 0xda, 0xc2, 0x1c, 0x77,
+            0xd9, 0xe7, 0x54, 0xa4, 0x60, 0x7b, 0x97,
+            0xac, 0xc7, 0x99, 0x60, 0xa9, 0xd2, 0xdc, 0x7b,
+        ];
+        let context = context(Direction::BetweenServers, [0; 8]);
+        let header = Header {
+            client: 0,
+            ..header()
+        };
+        let message = MessageHeader::answer_to(Kind::Beacon, 0);
+
+        let mut frame = [0; MAX_FRAME_LEN];
+        let len = context.seal(&mut SoftwareAes, &header, &message, b"payload", &mut frame);
+        assert_eq!(frame[..len], expected);
+
+        let mut received = expected;
+        assert_eq!(Header::read(&received, NETWORK_ID), header);
+        let (opened, payload) = context.open(&mut SoftwareAes, &mut received).unwrap();
+        assert_eq!(opened, message);
+        assert_eq!(&received[payload], b"payload");
+    }
+
     #[test]
     fn largest_payload_fills_the_frame() {
         assert_eq!(sealed(&[1; MAX_PAYLOAD_LEN]).len(), MAX_FRAME_LEN);

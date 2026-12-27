@@ -365,3 +365,122 @@ fn role_of(seniority: u8) -> Role {
         _ => Role::Primary,
     }
 }
+
+/// Written out, as the servers of a group are not updated at the same moment
+#[cfg(test)]
+mod beacon_format {
+    use super::*;
+    use crate::{frame::BROADCAST, sequence::CountingRandom, NetworkId};
+
+    const KEY: Key = Key::new([3; 32]);
+    const OWN_ADDRESS: MacAddress = [2, 0, 0, 0, 0, 1];
+    const OTHER_ADDRESS: MacAddress = [2, 0, 0, 0, 0, 2];
+
+    #[rustfmt::skip]
+    const CLIENT_STATE: [u8; 25] = [
+        // client
+        5,
+        // generation, counter
+        0, 0, 0, 1, 0, 0, 0, 2,
+        // session
+        9, 9, 9, 9, 9, 9, 9, 9,
+        // challenge
+        8, 8, 8, 8, 8, 8, 8, 8,
+    ];
+
+    fn group() -> Group {
+        Group::new(KEY, OWN_ADDRESS, &mut CountingRandom(1), 0)
+    }
+
+    fn written(group: &mut Group, peers: &[Peer]) -> Vec<u8> {
+        let mut beacon = [0; MAX_BEACON_LEN];
+        let len = group.write_beacon(peers, &mut beacon);
+        beacon[..len].to_vec()
+    }
+
+    fn accept(group: &mut Group, beacon: &[u8]) -> Vec<(u8, PeerState)> {
+        let header = Header {
+            receiver: BROADCAST,
+            sender: OTHER_ADDRESS,
+            network: NetworkId::new([2, 1, 2, 3, 4]),
+            client: SERVERS,
+            sequence: Sequence {
+                session: [6; 8],
+                counter: 1,
+            },
+        };
+        group
+            .accept(&header, beacon, &mut CountingRandom(50), 100)
+            .collect()
+    }
+
+    #[test]
+    fn smallest_beacon() {
+        // own challenge, no answers, no announcement
+        let expected = |seniority| [seniority, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0];
+        let mut group = group();
+        assert_eq!(written(&mut group, &[]), expected(0));
+
+        assert!(group.advance(PRIMARY_TIMEOUT_MS));
+
+        assert_eq!(written(&mut group, &[]), expected(1));
+    }
+
+    #[test]
+    fn beacon_with_everything() {
+        #[rustfmt::skip]
+        let received = [
+            // seniority of a primary server, its challenge
+            [3, 7, 7, 7, 7, 7, 7, 7, 7].as_slice(),
+            // number of answers, answers to the challenges of other servers
+            &[2, 4, 4, 4, 4, 4, 4, 4, 4, 1, 1, 1, 1, 1, 1, 1, 1],
+            // length of the announcement, announcement
+            &[3, 0xa1, 0xa2, 0xa3],
+            &CLIENT_STATE,
+        ]
+        .concat();
+        let mut group = group();
+
+        let states = accept(&mut group, &received);
+
+        let client_state = PeerState::from_bytes(CLIENT_STATE[1..].try_into().unwrap());
+        assert_eq!(states, [(5, client_state)]);
+        let others: Vec<_> = group.others(100).collect();
+        assert_eq!(
+            others,
+            [OtherServer {
+                address: OTHER_ADDRESS,
+                role: Role::Primary,
+                announcement: &[0xa1, 0xa2, 0xa3],
+            }]
+        );
+
+        assert!(group.announce(&[0xb1, 0xb2]));
+        let mut peer = Peer::new(5, KEY);
+        peer.state = client_state;
+        #[rustfmt::skip]
+        let expected = [
+            [0, 1, 1, 1, 1, 1, 1, 1, 1].as_slice(),
+            &[1, 7, 7, 7, 7, 7, 7, 7, 7],
+            &[2, 0xb1, 0xb2],
+            &CLIENT_STATE,
+        ]
+        .concat();
+        assert_eq!(written(&mut group, &[peer]), expected);
+    }
+
+    #[test]
+    fn truncated_beacon_is_ignored() {
+        let beacon = [
+            0, 7, 7, 7, 7, 7, 7, 7, 7, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 0xa1, 0xa2,
+        ];
+        for len in 0..beacon.len() {
+            let mut group = group();
+            accept(&mut group, &beacon[..len]);
+            assert_eq!(group.others(100).count(), 0);
+        }
+        let mut group = group();
+        accept(&mut group, &beacon);
+        assert_eq!(group.others(100).count(), 1);
+    }
+}

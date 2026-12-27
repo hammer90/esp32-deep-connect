@@ -47,18 +47,21 @@ pub fn random_token(random: &mut impl Random) -> [u8; 8] {
     token
 }
 
+/// Each token consists of the same byte, which is increased with the next one
+#[cfg(test)]
+pub struct CountingRandom(pub u8);
+
+#[cfg(test)]
+impl Random for CountingRandom {
+    fn fill(&mut self, buffer: &mut [u8]) {
+        buffer.fill(self.0);
+        self.0 += 1;
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
-
-    struct CountingRandom(u8);
-
-    impl Random for CountingRandom {
-        fn fill(&mut self, buffer: &mut [u8]) {
-            buffer.fill(self.0);
-            self.0 += 1;
-        }
-    }
 
     #[test]
     fn first_frame_starts_a_session() {
