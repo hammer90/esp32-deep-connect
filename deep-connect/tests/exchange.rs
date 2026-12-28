@@ -28,7 +28,7 @@ fn server(air: &Air, key: Key) -> TestServer {
         TestRandom,
         NETWORK,
         vec![Peer::new(6, Key::new([6; 32])), Peer::new(7, key)],
-        request_buffers(1),
+        request_buffers(3),
         frame_queue(FRAME_BUFFERS),
     )
 }
@@ -36,6 +36,11 @@ fn server(air: &Air, key: Key) -> TestServer {
 fn exchange(client: &mut TestClient, request: &[u8]) -> Option<Vec<u8>> {
     client.send(request).unwrap();
     receive(client, request)
+}
+
+fn exchange_parts(client: &mut TestClient, parts: &[&[u8]]) -> Option<Vec<u8>> {
+    client.send_parts(parts).unwrap();
+    receive_within(client, parts, TIMEOUT_MS)
 }
 
 fn connected_state(air: &Air) -> ClientState {
@@ -268,6 +273,77 @@ fn payload_is_limited_to_a_single_frame() {
         client.send(&[0; MAX_PAYLOAD_LEN + 1]),
         Err(Error::PayloadTooLong)
     );
+}
+
+#[test]
+fn parts_are_received_as_a_single_request() {
+    let air = Air::default();
+    let server = EchoServer::start(&air);
+    let state = connected_state(&air);
+    let frames_before = air.log().len();
+    let request: Vec<u8> = (0..2 * MAX_PAYLOAD_LEN + 5)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let parts: Vec<_> = request.chunks(MAX_PAYLOAD_LEN).collect();
+
+    let response = exchange_parts(&mut wake_up(&air, &state), &parts).unwrap();
+
+    let expected: Vec<_> = request
+        .iter()
+        .rev()
+        .take(MAX_PAYLOAD_LEN)
+        .copied()
+        .collect();
+    assert_eq!(response, expected);
+    assert_eq!(air.log().len() - frames_before, 4);
+    assert_eq!(server.stop(), [b"first".to_vec(), request]);
+}
+
+#[test]
+fn restarted_server_is_convinced_by_repeating_all_parts_once() {
+    let air = Air::default();
+    let server = EchoServer::start(&air);
+    let state = connected_state(&air);
+    server.stop();
+    let server = EchoServer::start(&air);
+    let frames_before = air.log().len();
+    let mut client = wake_up(&air, &state);
+
+    let response = exchange_parts(&mut client, &[b"ab", b"cd"]);
+
+    assert_eq!(response, Some(b"dcba".to_vec()));
+    let frames = &air.log()[frames_before..];
+    assert_eq!(sent_by(frames, CLIENT).len(), 4);
+    assert_eq!(sent_by(frames, SERVER).len(), 2);
+    assert_eq!(receive(&mut client, b"abcd"), None);
+    assert_eq!(server.stop(), [b"abcd"]);
+}
+
+#[test]
+fn incomplete_request_is_not_delivered_but_can_be_sent_again() {
+    let air = Air::default();
+    let server = EchoServer::start(&air);
+    let state = connected_state(&air);
+    let mut client = wake_up(&air, &state);
+    let parts: [&[u8]; 2] = [b"ab", b"cd"];
+    air.lose_next_frames(1);
+    assert_eq!(exchange_parts(&mut client, &parts), None);
+
+    assert_eq!(exchange_parts(&mut client, &parts), Some(b"dcba".to_vec()));
+    assert_eq!(server.stop(), [b"first".as_slice(), b"abcd"]);
+}
+
+#[test]
+fn nothing_is_sent_if_a_part_is_too_long() {
+    let air = Air::default();
+    let _server = EchoServer::start(&air);
+    let state = connected_state(&air);
+    let frames_before = air.log().len();
+
+    let result = wake_up(&air, &state).send_parts(&[b"ab", &[0; MAX_PAYLOAD_LEN + 1]]);
+
+    assert_eq!(result, Err(Error::PayloadTooLong));
+    assert_eq!(air.log().len(), frames_before);
 }
 
 #[test]

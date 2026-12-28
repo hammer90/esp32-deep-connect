@@ -1,5 +1,5 @@
 use crate::{
-    frame::{Context, Direction, Kind, MessageHeader, ReceiveFilter, BROADCAST},
+    frame::{Context, Direction, Kind, MessageHeader, ReceiveFilter, RequestPart, BROADCAST},
     group::{Group, OtherServer, MAX_BEACON_LEN, SERVERS},
     peer::Freshness,
     pending::{PendingRequests, RequestBuffer},
@@ -65,6 +65,8 @@ where
     /// `buffers` keep the requests received by a secondary server of a group while it waits for the
     /// responses of the primary one, so one per client is recommended. If all of them are in use,
     /// the oldest request is returned early. A single buffer is sufficient without a group.
+    /// Requests sent with [`Client::send_parts`](crate::Client::send_parts) need one for each part,
+    /// so add some for them.
     ///
     /// `frames` keeps everything received between two calls of [`Server::receive`], so it needs a
     /// buffer for each frame which might arrive while the application is busy with a request.
@@ -133,7 +135,8 @@ where
     }
 
     /// Waits for the next request and copies it to `request`. Scans and unproven requests are
-    /// answered on the way. A request not fitting into `request` is dropped.
+    /// answered on the way. A request not fitting into `request` is dropped, the length of one sent
+    /// in parts is only limited by the number of buffers.
     ///
     /// A secondary server returns a request as soon as it is answered by another one. This might
     /// exceed the timeout by the time the primary server has for its answer.
@@ -207,12 +210,17 @@ where
             }
             return Ok(None);
         }
-        if !self.is_fresh_request(incoming)? {
+        let Some(part) = self.fresh_request_part(incoming)? else {
             return Ok(None);
-        }
-        let oldest = self.pending.make_room(now, request);
+        };
+        let reply_to = ReplyTo::new(incoming);
+        let Some(position) = self.pending.position_of(&reply_to, part) else {
+            return Ok(None);
+        };
+        let oldest = self.pending.make_room(now, position, request);
         self.pending.push(
-            ReplyTo::new(incoming),
+            reply_to,
+            position,
             self.transport.payload(incoming),
             incoming.rssi,
             answer_at,
@@ -252,16 +260,23 @@ where
     }
 
     /// Answers everything besides fresh requests on its own
-    fn is_fresh_request(&mut self, incoming: &Incoming) -> Result<bool, Error<R::Error>> {
+    fn fresh_request_part(
+        &mut self,
+        incoming: &Incoming,
+    ) -> Result<Option<RequestPart>, Error<R::Error>> {
         let role = self.role();
+        let part = incoming.message.kind.request_part();
+        // a single answer is sufficient for all parts, as the client sends all of them again
+        let is_answered_later = part.is_some_and(|part| !part.is_last);
         let Some(peer) = find_peer(self.peers.as_mut(), incoming.header.client) else {
-            return Ok(false);
+            return Ok(None);
         };
         let freshness = peer
             .state
             .check(incoming.header.sequence, incoming.message.reference);
         match (freshness, incoming.message.kind, role) {
-            (Freshness::Proven, Kind::Request, _) => return Ok(true),
+            (Freshness::Proven, _, _) if part.is_some() => return Ok(part),
+            (Freshness::Unproven, _, _) if is_answered_later => {}
             (Freshness::Proven, Kind::Hello, Role::Primary) => {
                 self.welcome(incoming, NO_CHALLENGE)?
             }
@@ -272,7 +287,7 @@ where
             }
             _ => {}
         }
-        Ok(false)
+        Ok(None)
     }
 
     fn welcome(

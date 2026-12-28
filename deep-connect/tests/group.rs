@@ -89,7 +89,7 @@ fn start_slow_group(
 
 fn exchange(client: &mut TestClient, request: &[u8]) -> Option<Vec<u8>> {
     client.send(request).unwrap();
-    receive_within(client, request, PATIENCE_MS)
+    receive_within(client, &[request], PATIENCE_MS)
 }
 
 fn connect(air: &Air, state: &ClientState) {
@@ -129,7 +129,7 @@ fn send_together(clients: &mut [TestClient]) -> Vec<Vec<u8>> {
 
 fn assert_all_answered(clients: &mut [TestClient], requests: &[Vec<u8>]) {
     for (client, request) in clients.iter_mut().zip(requests) {
-        let response = receive_within(client, request, PATIENCE_MS);
+        let response = receive_within(client, &[request], PATIENCE_MS);
         assert_eq!(response, Some(vec![request[1], request[0]]));
     }
 }
@@ -193,6 +193,29 @@ fn all_servers_receive_but_only_one_answers() {
     assert_eq!(primary.stop(), expected);
     for secondary in secondaries {
         assert!(!secondary.is_primary());
+        assert_eq!(secondary.stop(), expected);
+    }
+}
+
+#[test]
+fn all_servers_join_the_parts_but_only_one_answers() {
+    let air = Air::accelerated(SPEED);
+    let (primary, secondaries) = start_group(&air, 2..=3);
+    let state = ClientState::uninited();
+    connect(&air, &state);
+    let frames_before = frames_to_client(&air);
+    let mut client = wake_up(&air, &state);
+    let parts: [&[u8]; 3] = [b"ab", b"cd", b"ef"];
+
+    client.send_parts(&parts).unwrap();
+    let response = receive_within(&mut client, &parts, PATIENCE_MS);
+
+    assert_eq!(response, Some(b"fedcba".to_vec()));
+    wait_simulated(2);
+    assert_eq!(frames_to_client(&air) - frames_before, 1);
+    let expected = [b"first".as_slice(), b"abcdef"];
+    assert_eq!(primary.stop(), expected);
+    for secondary in secondaries {
         assert_eq!(secondary.stop(), expected);
     }
 }

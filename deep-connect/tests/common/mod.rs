@@ -21,6 +21,7 @@ pub const CLIENT: MacAddress = [2, 0, 0, 0, 0, 1];
 pub const TIMEOUT_MS: u32 = 300;
 pub const DWELL_MS: u32 = 30;
 pub const FRAME_BUFFERS: usize = 32;
+pub const MAX_REQUEST_LEN: usize = 3 * MAX_PAYLOAD_LEN;
 
 pub type TestClient<'s> = Client<'s, SimulatedRadio, SoftwareAes, TestRandom>;
 pub type TestServer =
@@ -30,7 +31,7 @@ pub fn request_buffers(count: usize) -> Vec<RequestBuffer> {
     (0..count).map(|_| RequestBuffer::new()).collect()
 }
 
-/// Answers each request with the same bytes in reverse order
+/// Answers each request with the same bytes in reverse order, limited to a single frame
 pub struct EchoServer {
     stop: Arc<AtomicBool>,
     is_primary: Arc<AtomicBool>,
@@ -59,7 +60,7 @@ impl EchoServer {
         let requests = Arc::new(Mutex::new(vec![]));
         let (is_stopped, role, received) = (stop.clone(), is_primary.clone(), requests.clone());
         let handle = thread::spawn(move || {
-            let mut buffer = [0; MAX_PAYLOAD_LEN];
+            let mut buffer = [0; MAX_REQUEST_LEN];
             while !is_stopped.load(Ordering::Relaxed) {
                 let request = server.receive(&mut buffer, 5).unwrap();
                 role.store(server.role() == Role::Primary, Ordering::Relaxed);
@@ -72,6 +73,7 @@ impl EchoServer {
                 thread::sleep(processing_time);
                 if let Some(reply_to) = request.reply_to.filter(|_| answers) {
                     data.reverse();
+                    data.truncate(MAX_PAYLOAD_LEN);
                     server.respond(reply_to, &data).unwrap();
                 }
             }
@@ -132,13 +134,17 @@ pub fn wake_up_as<'s>(
 }
 
 pub fn receive(client: &mut TestClient, request: &[u8]) -> Option<Vec<u8>> {
-    receive_within(client, request, TIMEOUT_MS)
+    receive_within(client, &[request], TIMEOUT_MS)
 }
 
-pub fn receive_within(client: &mut TestClient, request: &[u8], timeout_ms: u32) -> Option<Vec<u8>> {
+pub fn receive_within(
+    client: &mut TestClient,
+    parts: &[&[u8]],
+    timeout_ms: u32,
+) -> Option<Vec<u8>> {
     let mut buffer = [0; MAX_PAYLOAD_LEN];
     client
-        .receive(request, &mut buffer, timeout_ms)
+        .receive_for_parts(parts, &mut buffer, timeout_ms)
         .unwrap()
         .map(|response| {
             assert_eq!(response.rssi, RSSI);

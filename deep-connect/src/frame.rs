@@ -35,7 +35,7 @@ const SEALED: usize = 44;
 const MESSAGE_HEADER_LEN: usize = 9;
 const MIN_FRAME_LEN: usize = SEALED + MESSAGE_HEADER_LEN + TAG_LEN;
 
-/// Longest request or response, a message is never split
+/// Longest response or part of a request, nothing is split automatically
 pub const MAX_PAYLOAD_LEN: usize = MAX_FRAME_LEN - MIN_FRAME_LEN;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -53,6 +53,16 @@ pub(crate) enum Kind {
     Response = 4,
     Beacon = 5,
     PartialResponse = 6,
+    FirstRequestPart = 7,
+    MiddleRequestPart = 8,
+    LastRequestPart = 9,
+}
+
+/// Position within a request, the counters of all its parts are consecutive
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct RequestPart {
+    pub is_first: bool,
+    pub is_last: bool,
 }
 
 impl Kind {
@@ -64,9 +74,32 @@ impl Kind {
             Self::Response,
             Self::Beacon,
             Self::PartialResponse,
+            Self::FirstRequestPart,
+            Self::MiddleRequestPart,
+            Self::LastRequestPart,
         ]
         .into_iter()
         .find(|kind| *kind as u8 == byte)
+    }
+
+    pub fn from_request_part(part: RequestPart) -> Self {
+        match (part.is_first, part.is_last) {
+            (true, true) => Self::Request,
+            (true, false) => Self::FirstRequestPart,
+            (false, false) => Self::MiddleRequestPart,
+            (false, true) => Self::LastRequestPart,
+        }
+    }
+
+    pub fn request_part(self) -> Option<RequestPart> {
+        let (is_first, is_last) = match self {
+            Self::Request => (true, true),
+            Self::FirstRequestPart => (true, false),
+            Self::MiddleRequestPart => (false, false),
+            Self::LastRequestPart => (false, true),
+            _ => return None,
+        };
+        Some(RequestPart { is_first, is_last })
     }
 }
 
@@ -360,6 +393,30 @@ mod test {
         let (opened, payload) = context.open(&mut SoftwareAes, &mut received).unwrap();
         assert_eq!(opened, message);
         assert_eq!(&received[payload], b"payload");
+    }
+
+    #[test]
+    fn message_header_never_changes() {
+        for (kind, byte) in [
+            (Kind::Hello, 1),
+            (Kind::Request, 2),
+            (Kind::Welcome, 3),
+            (Kind::Response, 4),
+            (Kind::Beacon, 5),
+            (Kind::PartialResponse, 6),
+            (Kind::FirstRequestPart, 7),
+            (Kind::MiddleRequestPart, 8),
+            (Kind::LastRequestPart, 9),
+        ] {
+            let expected = [byte, 1, 2, 3, 4, 0, 0, 0, 0];
+            let message = MessageHeader::answer_to(kind, 0x01020304);
+
+            let mut plain = [0; MESSAGE_HEADER_LEN];
+            message.write(&mut plain);
+
+            assert_eq!(plain, expected);
+            assert_eq!(MessageHeader::read(&expected), Some(message));
+        }
     }
 
     #[test]

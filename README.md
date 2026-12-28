@@ -48,7 +48,7 @@ if let Some(request) = server.receive(&mut buffer, 500)? {
 
 - Each response [belongs to a request](#requests-and-their-responses), a server can't send anything on its own.
 - [Several servers](#multiple-servers) can share the same clients.
-- A message has to fit into a single frame (`MAX_PAYLOAD_LEN`, 1439 bytes), it is never split.
+- A frame carries up to 1439 bytes (`MAX_PAYLOAD_LEN`), nothing is split automatically. Longer requests and responses can be [sent in parts](#messages-in-parts).
 - `scan` tries all channels and is never started by the library itself.
 - All memory for received messages is [supplied by the caller](#receiving), nothing is allocated per message.
 - The feature `simulation` of `deep-connect` offers an in-memory radio and a software AES for tests.
@@ -64,7 +64,7 @@ callback -> on_frame -> FrameQueue ---|--> decrypt, check -> RequestBuffer -> ap
 
 - `FrameQueue` with its `FrameBuffer`s keeps the frames arriving while nobody calls `receive`, e.g. because several clients send while the server is busy with another request. The wifi driver knows only a global callback, which passes each frame to `deep_connect::on_frame` and from there to the client or server it belongs to, see [below](#several-instances-on-one-device).
 - `on_frame` never blocks and decrypts nothing. It only drops the frames of others and exact repetitions by the hardware of the sender, so a buffer is needed per message and not per transmission. `EspRadio` logs a warning if frames got lost because all buffers were in use.
-- `RequestBuffer`s keep the authentic requests while a [secondary server](#roles) waits for the response of the primary one. A single one is sufficient without a group.
+- `RequestBuffer`s keep the authentic requests while a [secondary server](#roles) waits for the response of the primary one. A single one is sufficient without a group. Requests [in parts](#messages-in-parts) need one for each part.
 - Another driver has to implement `Radio`: call `on_frame` for each received frame and wake up all threads in `Radio::wait` if it returns `Delivery::Queued`.
 
 ### Several instances on one device
@@ -110,7 +110,7 @@ Two options of `EspRadio` change that. Both rely on functions which are not part
 
 ## Exchange
 
-There are five kinds of messages between client and server, all of them encrypted and authenticated with the key of the client:
+These are the kinds of messages between client and server, all of them encrypted and authenticated with the key of the client:
 
 | kind     | direction | reference                | payload                            |
 |----------|-----------|--------------------------|------------------------------------|
@@ -119,6 +119,7 @@ There are five kinds of messages between client and server, all of them encrypte
 | Request  | to server | challenge, if any        | request of the application         |
 | Response | to client | counter of the request   | response of the application        |
 | PartialResponse | to client | counter of the request | one of several responses, a Response follows |
+| FirstRequestPart, MiddleRequestPart, LastRequestPart | to server | challenge, if any | part of a longer request |
 
 Usually only Request and Response are needed (see [below](#beacons) for the `Beacon` between several servers):
 
@@ -145,7 +146,11 @@ client                                      server
 - On the client there is no such context: `Client::receive` accepts the response to any request sent by this instance which is not settled yet. A response settles its request and all earlier ones, further responses to them are dropped. If a request is sent again, the late response to the first try is therefore accepted as well.
 - `reply_to` is only missing if there are [several servers](#multiple-servers) and another one answers.
 
-### Several responses
+### Messages in parts
+
+Nothing is split by the library itself, both directions have to be used explicitly, and they differ: a server needs a request as a whole before it can answer, while a client can handle each response on its own.
+
+#### Several responses
 
 A server can answer a request with more than one frame, e.g. to deliver bulky data in blocks: `Server::respond_partially` for all but the last one, which only borrows the `ReplyTo`, and `Server::respond` for the last one. All of them refer to the same request.
 
@@ -158,6 +163,22 @@ client                      server
 ```
 
 There is neither a number nor an acknowledgement or a flow control: each response stands on its own and might get lost. The application has to recognize them by their content and ask again for the missing ones. As the client has to receive them one right after the other, its `FrameQueue` needs a buffer for each of them.
+
+#### Request in parts
+
+A request not fitting into a single frame is passed as several slices to `Client::send_parts`, and with the same ones to `Client::receive_for_parts`:
+
+```
+client                      server
+  | --- FirstRequestPart ---> |   counter 42, kept in a RequestBuffer
+  | --- LastRequestPart ----> |   counter 43, receive returns the joined payload
+  | <------- Response ------- |   reference 43
+```
+
+- The parts are joined by the server, `Server::receive` returns them like any other request. So it does not matter whether a request was sent in parts, and replays, [challenges](#challenge) and [several servers](#multiple-servers) work the same way.
+- All parts have consecutive counters, which reveals a missing one. An incomplete request is never returned to the application. There is no acknowledgement for a single part: without a response the client has to send all of them again.
+- Each part needs a `RequestBuffer` until the request is complete. If all are in use, a complete request is returned early, otherwise the oldest incomplete one is dropped.
+- An unknown session is only answered after the last part, the client repeats all of them with the challenge then.
 
 ### Scan
 

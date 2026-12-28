@@ -153,7 +153,7 @@ fn exchange(air: &Air, network: NetworkId, state: &ClientState, request: &[u8]) 
         while client.scan(DWELL_MS).unwrap().is_none() {}
     }
     client.send(request).unwrap();
-    receive_within(&mut client, request, 5_000).unwrap()
+    receive_within(&mut client, &[request], 5_000).unwrap()
 }
 
 #[test]

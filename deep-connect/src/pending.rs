@@ -2,14 +2,15 @@
 //! while a secondary server waits for the responses of the primary one.
 
 use crate::{
+    frame::RequestPart,
     server::{ReplyTo, Request},
     MAX_PAYLOAD_LEN,
 };
 
-/// Memory for a single request of any length, see [`Server::new`](crate::Server::new)
+/// Memory for a request or for a part of a longer one, see [`Server::new`](crate::Server::new)
 #[derive(Debug)]
 pub struct RequestBuffer {
-    pending: Option<PendingRequest>,
+    pending: Option<PendingPart>,
     payload: [u8; MAX_PAYLOAD_LEN],
 }
 
@@ -28,9 +29,20 @@ impl Default for RequestBuffer {
     }
 }
 
+/// Where the payload of a frame belongs to
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct Position {
+    /// Arrival of the request, the same for all of its parts
+    request: u64,
+    offset: usize,
+    is_last: bool,
+}
+
+/// The last part stands for the whole request, as it is the one to be answered
 #[derive(Debug)]
-struct PendingRequest {
-    arrival: u64,
+struct PendingPart {
+    position: Position,
+    is_complete: bool,
     reply_to: ReplyTo,
     len: usize,
     rssi: i8,
@@ -56,22 +68,68 @@ impl<Q: AsMut<[RequestBuffer]>> PendingRequests<Q> {
         }
     }
 
-    /// Needs a free buffer, see [`PendingRequests::make_room`]
-    pub fn push(&mut self, reply_to: ReplyTo, payload: &[u8], rssi: i8, answer_at: u64) {
+    /// Returns `None` if a preceding part got lost. An incomplete request the client does not
+    /// continue is dropped.
+    pub fn position_of(&mut self, reply_to: &ReplyTo, part: RequestPart) -> Option<Position> {
+        let preceding = self.parts().find(|pending| {
+            !pending.is_complete
+                && !part.is_first
+                && pending.reply_to.client == reply_to.client
+                && pending.reply_to.session == reply_to.session
+                && pending.reply_to.counter.checked_add(1) == Some(reply_to.counter)
+        });
+        let preceding = preceding.map(|pending| Position {
+            request: pending.position.request,
+            offset: pending.position.offset + pending.len,
+            is_last: part.is_last,
+        });
+        let continued = preceding.map(|position| position.request);
+        self.drop_parts(|pending| {
+            !pending.is_complete
+                && pending.reply_to.client == reply_to.client
+                && Some(pending.position.request) != continued
+        });
+        if !part.is_first {
+            return preceding;
+        }
+        self.arrivals += 1;
+        Some(Position {
+            request: self.arrivals,
+            offset: 0,
+            is_last: part.is_last,
+        })
+    }
+
+    /// Needs a free buffer, see [`PendingRequests::make_room`]. Without one, e.g. because of too few
+    /// buffers for all parts, the whole request is dropped.
+    pub fn push(
+        &mut self,
+        reply_to: ReplyTo,
+        position: Position,
+        payload: &[u8],
+        rssi: i8,
+        answer_at: u64,
+    ) {
         let mut buffers = self.buffers.as_mut().iter_mut();
         let Some(buffer) = buffers.find(|buffer| buffer.pending.is_none()) else {
+            self.drop_parts(|pending| pending.position.request == position.request);
             return;
         };
         buffer.payload[..payload.len()].copy_from_slice(payload);
-        buffer.pending = Some(PendingRequest {
-            arrival: self.arrivals,
+        buffer.pending = Some(PendingPart {
+            position,
+            is_complete: false,
             reply_to,
             len: payload.len(),
             rssi,
             answer_at,
             is_left_to_others: false,
         });
-        self.arrivals += 1;
+        if position.is_last {
+            self.parts()
+                .filter(|part| part.position.request == position.request)
+                .for_each(|part| part.is_complete = true);
+        }
     }
 
     pub fn is_empty(&mut self) -> bool {
@@ -86,6 +144,10 @@ impl<Q: AsMut<[RequestBuffer]>> PendingRequests<Q> {
     /// earlier ones anymore. As a server answers one request after the other, it gets time for the
     /// remaining ones until `next_answer_at`.
     pub fn settle(&mut self, client: u8, counter: u32, next_answer_at: u64) {
+        // this server missed one of the parts
+        self.drop_parts(|part| {
+            !part.is_complete && part.reply_to.client == client && part.reply_to.counter <= counter
+        });
         let mut is_replay = true;
         for request in self.requests() {
             let is_answered =
@@ -104,16 +166,36 @@ impl<Q: AsMut<[RequestBuffer]>> PendingRequests<Q> {
     }
 
     /// Returns the oldest request if all buffers are in use, even if it is too early to answer it,
-    /// because receiving another one is more important.
-    pub fn make_room(&mut self, now: u64, target: &mut [u8]) -> Option<Request> {
-        let mut buffers = self.buffers.as_mut().iter();
-        if buffers.any(|buffer| buffer.pending.is_none()) {
+    /// because receiving another one is more important. If there is none, the oldest incomplete
+    /// request is dropped, but not the one the frame at `position` belongs to.
+    pub fn make_room(
+        &mut self,
+        now: u64,
+        position: Position,
+        target: &mut [u8],
+    ) -> Option<Request> {
+        if self.has_free_buffer() {
             return None;
         }
-        if let Some(oldest) = self.requests().min_by_key(|request| request.arrival) {
+        if let Some(oldest) = self.requests().min_by_key(|last| last.position.request) {
             oldest.is_left_to_others |= now < oldest.answer_at;
         }
-        self.take_first(|_| true, target)
+        let oldest = self.take_first(|_| true, target);
+        if !self.has_free_buffer() {
+            let others = self
+                .parts()
+                .map(|part| part.position.request)
+                .filter(|request| *request != position.request);
+            if let Some(oldest) = others.min() {
+                self.drop_parts(|part| part.position.request == oldest);
+            }
+        }
+        oldest
+    }
+
+    fn has_free_buffer(&mut self) -> bool {
+        let mut buffers = self.buffers.as_mut().iter();
+        buffers.any(|buffer| buffer.pending.is_none())
     }
 
     pub fn take_settled(&mut self, target: &mut [u8]) -> Option<Request> {
@@ -125,35 +207,80 @@ impl<Q: AsMut<[RequestBuffer]>> PendingRequests<Q> {
         self.take_first(|request| request.answer_at <= now, target)
     }
 
-    fn requests(&mut self) -> impl Iterator<Item = &mut PendingRequest> {
+    fn parts(&mut self) -> impl Iterator<Item = &mut PendingPart> {
         self.buffers
             .as_mut()
             .iter_mut()
             .filter_map(|buffer| buffer.pending.as_mut())
     }
 
+    /// The last parts of all complete requests
+    fn requests(&mut self) -> impl Iterator<Item = &mut PendingPart> {
+        self.parts().filter(|part| part.position.is_last)
+    }
+
+    fn drop_parts(&mut self, matches: impl Fn(&PendingPart) -> bool) {
+        for buffer in self.buffers.as_mut() {
+            buffer.pending.take_if(|part| matches(part));
+        }
+    }
+
     /// Drops the ones not fitting into `target`
     fn take_first(
         &mut self,
-        matches: impl Fn(&PendingRequest) -> bool,
+        matches: impl Fn(&PendingPart) -> bool,
         target: &mut [u8],
     ) -> Option<Request> {
         loop {
-            let buffer = self
-                .buffers
-                .as_mut()
-                .iter_mut()
-                .filter(|buffer| buffer.pending.as_ref().is_some_and(&matches))
-                .min_by_key(|buffer| buffer.pending.as_ref().map(|request| request.arrival))?;
-            let request = buffer.pending.take()?;
-            if let Some(target) = target.get_mut(..request.len) {
-                target.copy_from_slice(&buffer.payload[..request.len]);
+            let last = self
+                .requests()
+                .filter(|last| matches(last))
+                .min_by_key(|last| last.position.request)?;
+            let request = last.position.request;
+            let len = last.position.offset + last.len;
+            let target = target.get_mut(..len);
+            let is_fitting = target.is_some();
+            if let Some(target) = target {
+                self.copy_parts(request, target);
+            }
+            let last = self.take_parts(request)?;
+            if is_fitting {
                 return Some(Request {
-                    client: request.reply_to.client,
-                    len: request.len,
-                    rssi: request.rssi,
-                    reply_to: (!request.is_left_to_others).then_some(request.reply_to),
+                    client: last.reply_to.client,
+                    len,
+                    rssi: last.rssi,
+                    reply_to: (!last.is_left_to_others).then_some(last.reply_to),
                 });
+            }
+        }
+    }
+
+    /// Frees the buffers of all parts and returns the last one
+    fn take_parts(&mut self, request: u64) -> Option<PendingPart> {
+        self.buffers
+            .as_mut()
+            .iter_mut()
+            .filter_map(|buffer| {
+                buffer
+                    .pending
+                    .take_if(|part| part.position.request == request)
+            })
+            .fold(None, |last, part| {
+                if part.position.is_last {
+                    Some(part)
+                } else {
+                    last
+                }
+            })
+    }
+
+    fn copy_parts(&mut self, request: u64, target: &mut [u8]) {
+        for buffer in self.buffers.as_mut() {
+            if let Some(part) = &buffer.pending {
+                if part.position.request == request {
+                    let offset = part.position.offset;
+                    target[offset..offset + part.len].copy_from_slice(&buffer.payload[..part.len]);
+                }
             }
         }
     }
@@ -167,15 +294,59 @@ mod test {
 
     type Pending = PendingRequests<[RequestBuffer; BUFFERS]>;
 
+    const WHOLE: RequestPart = RequestPart {
+        is_first: true,
+        is_last: true,
+    };
+    const FIRST: RequestPart = RequestPart {
+        is_first: true,
+        is_last: false,
+    };
+    const MIDDLE: RequestPart = RequestPart {
+        is_first: false,
+        is_last: false,
+    };
+    const LAST: RequestPart = RequestPart {
+        is_first: false,
+        is_last: true,
+    };
+
     /// The payload of each request is its counter
     fn push(pending: &mut Pending, client: u8, counter: u8, answer_at: u64) {
+        push_part(pending, client, counter, WHOLE, answer_at);
+    }
+
+    /// Like the server does, returns the counters of the request which made room
+    fn push_part(
+        pending: &mut Pending,
+        client: u8,
+        counter: u8,
+        part: RequestPart,
+        answer_at: u64,
+    ) -> Option<Vec<u8>> {
         let reply_to = ReplyTo {
             client,
             address: [client; 6],
             session: [client; 8],
             counter: counter.into(),
         };
-        pending.push(reply_to, &[counter], 0, answer_at);
+        let position = pending.position_of(&reply_to, part)?;
+        let made_room = joined(|target| pending.make_room(answer_at, position, target));
+        pending.push(reply_to, position, &[counter], 0, answer_at);
+        made_room
+    }
+
+    fn joined(take: impl FnOnce(&mut [u8]) -> Option<Request>) -> Option<Vec<u8>> {
+        let mut payload = [0; BUFFERS];
+        take(&mut payload).map(|request| payload[..request.len].to_vec())
+    }
+
+    fn joined_unanswered(pending: &mut Pending) -> Option<Vec<u8>> {
+        joined(|target| pending.take_unanswered(u64::MAX, target))
+    }
+
+    fn used_buffers(pending: &mut Pending) -> usize {
+        pending.parts().count()
     }
 
     fn pending(requests: &[(u8, u8, u64)]) -> Pending {
@@ -203,7 +374,12 @@ mod test {
     }
 
     fn made_room(pending: &mut Pending, now: u64) -> Summary {
-        summary(|target| pending.make_room(now, target))
+        let position = Position {
+            request: u64::MAX,
+            offset: 0,
+            is_last: true,
+        };
+        summary(|target| pending.make_room(now, position, target))
     }
 
     #[test]
@@ -281,6 +457,125 @@ mod test {
         assert!(pending.take_unanswered(300, &mut []).is_none());
 
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn parts_are_joined_even_if_the_ones_of_other_clients_are_in_between() {
+        let mut pending = pending(&[]);
+
+        push_part(&mut pending, 1, 5, FIRST, 300);
+        push_part(&mut pending, 2, 8, FIRST, 300);
+        assert!(pending.is_empty());
+        push_part(&mut pending, 2, 9, LAST, 300);
+        push_part(&mut pending, 1, 6, LAST, 300);
+
+        assert_eq!(joined_unanswered(&mut pending), Some(vec![5, 6]));
+        assert_eq!(joined_unanswered(&mut pending), Some(vec![8, 9]));
+        assert_eq!(joined_unanswered(&mut pending), None);
+        assert_eq!(used_buffers(&mut pending), 0);
+    }
+
+    #[test]
+    fn request_with_a_missing_part_is_dropped() {
+        for parts in [
+            &[(6, MIDDLE), (7, LAST)][..],
+            &[(5, FIRST), (7, LAST)],
+            &[(7, LAST)],
+            &[(5, FIRST), (6, MIDDLE), (8, FIRST), (9, LAST)],
+        ] {
+            let mut pending = pending(&[]);
+            for (counter, part) in parts {
+                push_part(&mut pending, 1, *counter, *part, 300);
+            }
+
+            let complete = parts.ends_with(&[(8, FIRST), (9, LAST)]);
+            assert_eq!(
+                joined_unanswered(&mut pending),
+                complete.then_some(vec![8, 9])
+            );
+            assert_eq!(used_buffers(&mut pending), 0);
+        }
+    }
+
+    #[test]
+    fn whole_request_replaces_an_incomplete_one() {
+        let mut pending = pending(&[]);
+
+        push_part(&mut pending, 1, 5, FIRST, 300);
+        push(&mut pending, 1, 7, 300);
+
+        assert_eq!(used_buffers(&mut pending), 1);
+        assert_eq!(joined_unanswered(&mut pending), Some(vec![7]));
+    }
+
+    #[test]
+    fn later_request_does_not_replace_a_complete_one() {
+        let mut pending = pending(&[]);
+
+        push_part(&mut pending, 1, 5, FIRST, 300);
+        push_part(&mut pending, 1, 6, LAST, 300);
+        push(&mut pending, 1, 7, 300);
+
+        assert_eq!(joined_unanswered(&mut pending), Some(vec![5, 6]));
+        assert_eq!(joined_unanswered(&mut pending), Some(vec![7]));
+    }
+
+    #[test]
+    fn response_drops_the_request_this_server_received_only_partially() {
+        let mut pending = pending(&[]);
+        push_part(&mut pending, 1, 5, FIRST, 300);
+        push_part(&mut pending, 2, 5, FIRST, 300);
+
+        pending.settle(1, 6, 300);
+
+        assert_eq!(used_buffers(&mut pending), 1);
+        push_part(&mut pending, 2, 6, LAST, 300);
+        assert_eq!(joined_unanswered(&mut pending), Some(vec![5, 6]));
+    }
+
+    #[test]
+    fn complete_request_makes_room_for_a_part_before_an_incomplete_one() {
+        let mut pending = pending(&[]);
+        push_part(&mut pending, 1, 0, FIRST, 300);
+        push_part(&mut pending, 2, 0, FIRST, 300);
+        push_part(&mut pending, 2, 1, LAST, 300);
+        push_part(&mut pending, 3, 0, FIRST, 300);
+
+        let made_room = push_part(&mut pending, 3, 1, LAST, 300);
+
+        assert_eq!(made_room, Some(vec![0, 1]));
+        push_part(&mut pending, 1, 1, LAST, 300);
+        assert_eq!(joined_unanswered(&mut pending), Some(vec![0, 1]));
+        assert_eq!(joined_unanswered(&mut pending), Some(vec![0, 1]));
+        assert_eq!(used_buffers(&mut pending), 0);
+    }
+
+    #[test]
+    fn oldest_incomplete_request_makes_room_for_another_part() {
+        let mut pending = pending(&[]);
+        for client in 1..=4 {
+            push_part(&mut pending, client, client, FIRST, 300);
+        }
+
+        push_part(&mut pending, 1, 2, LAST, 300);
+
+        assert_eq!(joined_unanswered(&mut pending), Some(vec![1, 2]));
+        assert_eq!(used_buffers(&mut pending), 2);
+        push_part(&mut pending, 2, 3, LAST, 300);
+        assert_eq!(joined_unanswered(&mut pending), None);
+    }
+
+    #[test]
+    fn request_with_more_parts_than_buffers_is_dropped() {
+        let mut pending = pending(&[]);
+        push_part(&mut pending, 1, 0, FIRST, 300);
+        for counter in 1..=4 {
+            push_part(&mut pending, 1, counter, MIDDLE, 300);
+        }
+        push_part(&mut pending, 1, 5, LAST, 300);
+
+        assert_eq!(joined_unanswered(&mut pending), None);
+        assert_eq!(used_buffers(&mut pending), 0);
     }
 
     #[test]

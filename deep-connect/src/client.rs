@@ -1,8 +1,9 @@
 use crate::{
-    frame::{Context, Direction, Kind, MessageHeader, ReceiveFilter, BROADCAST},
+    frame::{Context, Direction, Kind, MessageHeader, ReceiveFilter, RequestPart, BROADCAST},
     sequence::{Challenge, NO_CHALLENGE, NO_SESSION},
     transport::{Incoming, Outgoing, Transport},
     BlockCipher, ClientState, Credentials, Error, FrameQueue, MacAddress, Radio, Random,
+    MAX_PAYLOAD_LEN,
 };
 
 const CHANNELS: core::ops::RangeInclusive<u8> = 1..=13;
@@ -60,10 +61,29 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
 
     /// Sends the request on the last known channel without checking for a server first
     pub fn send(&mut self, request: &[u8]) -> Result<(), Error<R::Error>> {
+        self.send_parts(&[request])
+    }
+
+    /// Like [`Client::send`] for a request which does not fit into a single frame, each part is
+    /// limited to [`MAX_PAYLOAD_LEN`]. Use [`Client::receive_for_parts`] to wait for the response.
+    ///
+    /// The server returns the joined parts as a single request, or nothing if one of them got lost.
+    /// It needs a [`RequestBuffer`](crate::RequestBuffer) for each part.
+    pub fn send_parts(&mut self, parts: &[&[u8]]) -> Result<(), Error<R::Error>> {
+        if parts.iter().any(|part| part.len() > MAX_PAYLOAD_LEN) {
+            return Err(Error::PayloadTooLong);
+        }
         let channel = self.state.channel().ok_or(Error::UnknownChannel)?;
         self.tune_to(channel)?;
         let server = self.state.server().unwrap_or(BROADCAST);
-        self.transmit(server, Kind::Request, request)
+        for (index, part) in parts.iter().enumerate() {
+            let kind = Kind::from_request_part(RequestPart {
+                is_first: index == 0,
+                is_last: index + 1 == parts.len(),
+            });
+            self.transmit(server, kind, part)?;
+        }
+        Ok(())
     }
 
     /// Waits for the response to `request`, which has to be the one passed to [`Client::send`].
@@ -79,13 +99,23 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
         response: &mut [u8],
         timeout_ms: u32,
     ) -> Result<Option<Response>, Error<R::Error>> {
+        self.receive_for_parts(&[request], response, timeout_ms)
+    }
+
+    /// Like [`Client::receive`], `parts` have to be the ones passed to [`Client::send_parts`]
+    pub fn receive_for_parts(
+        &mut self,
+        parts: &[&[u8]],
+        response: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<Option<Response>, Error<R::Error>> {
         let deadline = self.transport.deadline(timeout_ms);
         while let Some(incoming) = self.next_answer(deadline)? {
             match incoming.message.kind {
                 Kind::Welcome => {
                     self.accept_welcome(&incoming);
                     if self.challenge != NO_CHALLENGE {
-                        self.send(request)?;
+                        self.send_parts(parts)?;
                     }
                 }
                 kind @ (Kind::Response | Kind::PartialResponse) => {
@@ -110,7 +140,7 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
                         is_partial,
                     }));
                 }
-                Kind::Hello | Kind::Request | Kind::Beacon => {}
+                _ => {}
             }
         }
         Ok(None)
