@@ -258,7 +258,7 @@ Up to 8 servers can share the same clients. They need the same `NetworkId`, the 
 // one per client, see below
 let request_buffers = peers.iter().map(|_| RequestBuffer::new()).collect();
 let mut server = EspServer::new(radio, EspAes::default(), EspRandom, network, peers, request_buffers, &FRAMES)
-    .with_group(group_key);
+    .with_group(group_key, GroupConfig::default())?;
 
 if let Some(request) = server.receive(&mut buffer, 500)? {
     store(&buffer[..request.len]);
@@ -272,6 +272,21 @@ let is_primary = server.role() == Role::Primary;
 
 All of them receive each request, no matter to which address it was sent, but only the primary one answers. They depend on the repetitions of a request to receive it reliably, so do not use `EspRadio::with_acknowledgements` in a group. The clients are not aware of the other servers: they accept the response of each server knowing their key and send the next request to the one which answered.
 The client id 0 is reserved for the frames between the servers.
+
+### Timing
+
+`GroupConfig` contains all durations used by a group, the following sections mention its default values. All servers of a group should use the same ones:
+
+| field                 | default | meaning |
+|-----------------------|---------|---------|
+| `beacon_interval_ms`  | 1000    | time between two [beacons](#beacons) |
+| `primary_timeout_ms`  | 10000   | a server not heard for this time is gone, the primary one is replaced |
+| `election_stagger_ms` | 2000    | added to `primary_timeout_ms` for each server with a lower address, longer than `beacon_interval_ms` |
+| `takeover_delay_ms`   | 300     | time of the primary server for its response before another one answers |
+| `takeover_stagger_ms` | 100     | added to `takeover_delay_ms` for each server with a lower address |
+
+`with_group` returns an error if `beacon_interval_ms` is not shorter than `primary_timeout_ms`.
+The client has to wait longer for a response than `takeover_delay_ms`, see the `timeout_ms` of `Client::exchange`.
 
 ### Beacons
 
@@ -306,7 +321,7 @@ if let Some(primary) = primary {
 
 - A server starts as secondary one and becomes the primary one if it does not hear any for 10 s. If there are several candidates, the one with the lowest address is the first, the next ones wait 2 s longer each.
 - A restarted server therefore stays a secondary one if another one took over in the meantime.
-- Two primary servers are possible for a while, e.g. if they were on different channels. As soon as they hear each other the one with the shorter time in this role (counted up to 60 s) gives way, the address only decides a draw. Both answer the clients in the meantime.
+- Two primary servers are possible for a while, e.g. if they were on different channels. As soon as they hear each other the one with the shorter time in this role (counted up to 60 beacons) gives way, the address only decides a draw. Both answer the clients in the meantime.
 - A secondary server waits for the response of the primary one before it returns a request. If there is none within 300 ms (100 ms more for each server with a lower address) it returns the request with a `reply_to`, so clients are answered in the first seconds after a crash too. This needs a known session: scans and challenges are left to the primary server.
 - Requests of several clients wait side by side, each one with its own time limit. As the primary server answers one after the other, each of its responses restarts the limit of the remaining ones.
 - Each waiting request occupies one of the `RequestBuffer`s passed to `Server::new`, so one per client is recommended. If all of them are in use, the oldest request is returned without a `reply_to`, receiving another one is more important.

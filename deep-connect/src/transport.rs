@@ -15,6 +15,8 @@ pub enum Error<E> {
     /// Longer than [`MAX_PAYLOAD_LEN`], or [`MAX_ANNOUNCEMENT_LEN`](crate::MAX_ANNOUNCEMENT_LEN)
     /// for an announcement
     PayloadTooLong,
+    /// See [`Server::with_group`](crate::Server::with_group)
+    InvalidConfig,
 }
 
 impl<E> From<E> for Error<E> {
@@ -29,6 +31,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Radio(error) => write!(f, "radio: {}", error),
             Self::UnknownChannel => f.write_str("the channel of the server is unknown"),
             Self::PayloadTooLong => f.write_str("payload too long"),
+            Self::InvalidConfig => f.write_str("invalid timing of the group"),
         }
     }
 }

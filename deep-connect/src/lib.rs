@@ -29,7 +29,7 @@ mod transport;
 pub use client::{Client, Response};
 pub use credentials::{Credentials, Key, NetworkId};
 pub use frame::{MAX_FRAME_LEN, MAX_PAYLOAD_LEN};
-pub use group::{OtherServer, Role, MAX_ANNOUNCEMENT_LEN, MAX_SERVERS};
+pub use group::{GroupConfig, OtherServer, Role, MAX_ANNOUNCEMENT_LEN, MAX_SERVERS};
 pub use hal::{Block, BlockCipher, MacAddress, Radio, Random};
 pub use peer::Peer;
 pub use pending::RequestBuffer;

@@ -12,7 +12,7 @@ use std::{
 use common::*;
 use deep_connect::{
     simulation::{frame_queue, Air, SoftwareAes, TestRandom},
-    ClientState, Error, Key, MacAddress, Peer, Role, Server, MAX_ANNOUNCEMENT_LEN,
+    ClientState, Error, GroupConfig, Key, MacAddress, Peer, Role, Server, MAX_ANNOUNCEMENT_LEN,
 };
 
 const SPEED: u32 = 20;
@@ -41,7 +41,8 @@ fn server_with(air: &Air, server: u8, channel: u8, frame_buffers: usize) -> Test
         request_buffers(CLIENTS.len()),
         frame_queue(frame_buffers),
     )
-    .with_group(GROUP_KEY)
+    .with_group(GROUP_KEY, GroupConfig::default())
+    .unwrap()
 }
 
 fn start(air: &Air, server: u8) -> EchoServer {
@@ -538,6 +539,18 @@ fn announcement_can_be_replaced_and_does_not_affect_the_clients() {
 }
 
 #[test]
+fn invalid_config_is_refused() {
+    let config = GroupConfig {
+        primary_timeout_ms: 1_000,
+        ..Default::default()
+    };
+
+    let result = server_on(&Air::default(), 1, CHANNEL).with_group(GROUP_KEY, config);
+
+    assert_eq!(result.err(), Some(Error::InvalidConfig));
+}
+
+#[test]
 fn servers_with_another_key_are_ignored() {
     let air = Air::accelerated(SPEED);
     let (primary, _) = start_group(&air, []);
@@ -550,7 +563,8 @@ fn servers_with_another_key_are_ignored() {
         request_buffers(1),
         frame_queue(FRAME_BUFFERS),
     )
-    .with_group(Key::new([8; 32]));
+    .with_group(Key::new([8; 32]), GroupConfig::default())
+    .unwrap();
     let foreign = EchoServer::spawn(foreign);
 
     wait_until("foreign server is part of the group", || {

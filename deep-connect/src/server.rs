@@ -1,6 +1,6 @@
 use crate::{
     frame::{Context, Direction, Kind, MessageHeader, ReceiveFilter, RequestPart, BROADCAST},
-    group::{Group, OtherServer, MAX_BEACON_LEN, SERVERS},
+    group::{Group, GroupConfig, OtherServer, MAX_BEACON_LEN, SERVERS},
     peer::Freshness,
     pending::{PendingRequests, RequestBuffer},
     sequence::{Challenge, Sequence, Session, NO_CHALLENGE},
@@ -102,10 +102,16 @@ where
     ///
     /// Starts as [`Role::Secondary`]. The servers find out on their own which of them is the
     /// primary one, but only while [`Server::receive`] is called regularly.
-    pub fn with_group(mut self, key: Key) -> Self {
+    ///
+    /// Fails if `beacon_interval_ms` is not shorter than `primary_timeout_ms`.
+    pub fn with_group(mut self, key: Key, config: GroupConfig) -> Result<Self, Error<R::Error>> {
+        if !config.is_valid() {
+            return Err(Error::InvalidConfig);
+        }
         let Transport { radio, random, .. } = &mut self.transport;
-        self.group = Some(Group::new(key, radio.address(), random, radio.now_ms()));
-        self
+        let (address, now) = (radio.address(), radio.now_ms());
+        self.group = Some(Group::new(key, config, address, random, now));
+        Ok(self)
     }
 
     /// Might be changed by each call of [`Server::receive`], always [`Role::Primary`] without a
@@ -128,7 +134,7 @@ where
         }
     }
 
-    /// The other servers of the group heard within the last seconds
+    /// The other servers of the group heard within [`GroupConfig::primary_timeout_ms`]
     pub fn other_servers(&self) -> impl Iterator<Item = OtherServer<'_>> {
         let now = self.transport.radio.now_ms();
         self.group.iter().flat_map(move |group| group.others(now))
