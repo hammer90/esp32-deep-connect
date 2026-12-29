@@ -18,7 +18,7 @@ static FRAME_BUFFERS: [FrameBuffer; 2] = [const { FrameBuffer::new() }; 2];
 static FRAMES: FrameQueue = FrameQueue::new(&FRAME_BUFFERS);
 
 let credentials = Credentials { network, client: id, key };
-let mut client = EspClient::new(EspRadio::start()?, EspAes::default(), EspRandom, credentials, &STATE, &FRAMES);
+let mut client = EspClient::new(EspRadio::start()?, EspAes::default(), EspRandom, credentials, &STATE, &FRAMES)?;
 
 if !client.is_channel_known() {
     client.scan(60)?;
@@ -35,7 +35,7 @@ static FRAMES: FrameQueue = FrameQueue::new(&FRAME_BUFFERS);
 
 let peers = vec![Peer::new(id, key)];
 let request_buffers = vec![RequestBuffer::new()];
-let mut server = EspServer::new(EspRadio::start()?, EspAes::default(), EspRandom, network, peers, request_buffers, &FRAMES);
+let mut server = EspServer::new(EspRadio::start()?, EspAes::default(), EspRandom, network, peers, request_buffers, &FRAMES)?;
 
 if let Some(request) = server.receive(&mut buffer, 500)? {
     // ties the answer to this request, always present as long as there is a single server
@@ -75,7 +75,7 @@ static BULK_FRAME_BUFFERS: [FrameBuffer; 2] = [const { FrameBuffer::new() }; 2];
 static BULK_FRAMES: FrameQueue = FrameQueue::new(&BULK_FRAME_BUFFERS);
 
 // in a thread of its own, also while another server is receiving
-let mut server = EspServer::new(EspRadio::start()?, EspAes::default(), EspRandom, network.derived(id), peers, request_buffers, &BULK_FRAMES);
+let mut server = EspServer::new(EspRadio::start()?, EspAes::default(), EspRandom, network.derived(id), peers, request_buffers, &BULK_FRAMES)?;
 ```
 
 - Each one needs its own `FrameQueue` and `EspRadio`. `on_frame` splits the frames by `NetworkId` and client id, so they have to differ in at least one of them.
@@ -257,7 +257,7 @@ Up to 8 servers can share the same clients. They need the same `NetworkId`, the 
 ```rust
 // one per client, see below
 let request_buffers = peers.iter().map(|_| RequestBuffer::new()).collect();
-let mut server = EspServer::new(radio, EspAes::default(), EspRandom, network, peers, request_buffers, &FRAMES)
+let mut server = EspServer::new(radio, EspAes::default(), EspRandom, network, peers, request_buffers, &FRAMES)?
     .with_group(group_key, GroupConfig::default())?;
 
 if let Some(request) = server.receive(&mut buffer, 500)? {

@@ -17,6 +17,10 @@ pub enum Error<E> {
     PayloadTooLong,
     /// See [`Server::with_group`](crate::Server::with_group)
     InvalidConfig,
+    /// A server needs at least one [`RequestBuffer`](crate::RequestBuffer)
+    NoRequestBuffer,
+    /// The [`FrameQueue`] belongs to another client or server
+    FrameQueueInUse,
 }
 
 impl<E> From<E> for Error<E> {
@@ -32,6 +36,10 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::UnknownChannel => f.write_str("the channel of the server is unknown"),
             Self::PayloadTooLong => f.write_str("payload too long"),
             Self::InvalidConfig => f.write_str("invalid timing of the group"),
+            Self::NoRequestBuffer => f.write_str("at least one request buffer is needed"),
+            Self::FrameQueueInUse => {
+                f.write_str("the frame queue is already used by another client or server")
+            }
         }
     }
 }
@@ -71,17 +79,17 @@ impl<R: Radio, C: BlockCipher, G: Random> Transport<R, C, G> {
         random: G,
         filter: ReceiveFilter,
         frames: &'static FrameQueue,
-    ) -> Self {
-        let inbox = Inbox::open(frames, &filter);
+    ) -> Result<Self, Error<R::Error>> {
+        let inbox = Inbox::open(frames, &filter).ok_or(Error::FrameQueueInUse)?;
         radio.deliver_to(frames);
-        Self {
+        Ok(Self {
             radio,
             cipher,
             random,
             frame: [0; MAX_FRAME_LEN],
             filter,
             inbox,
-        }
+        })
     }
 
     pub fn payload(&self, incoming: &Incoming) -> &[u8] {

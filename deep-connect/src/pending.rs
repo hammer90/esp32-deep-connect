@@ -57,15 +57,13 @@ pub(crate) struct PendingRequests<Q> {
 }
 
 impl<Q: AsMut<[RequestBuffer]>> PendingRequests<Q> {
-    pub fn new(mut buffers: Q) -> Self {
-        assert!(
-            !buffers.as_mut().is_empty(),
-            "at least one request buffer is needed"
-        );
-        Self {
+    /// Returns `None` without any buffer
+    pub fn new(mut buffers: Q) -> Option<Self> {
+        let is_usable = !buffers.as_mut().is_empty();
+        is_usable.then_some(Self {
             buffers,
             arrivals: 0,
-        }
+        })
     }
 
     /// Returns `None` if a preceding part got lost. An incomplete request the client does not
@@ -350,7 +348,7 @@ mod test {
     }
 
     fn pending(requests: &[(u8, u8, u64)]) -> Pending {
-        let mut pending = PendingRequests::new([const { RequestBuffer::new() }; BUFFERS]);
+        let mut pending = PendingRequests::new([const { RequestBuffer::new() }; BUFFERS]).unwrap();
         for &(client, counter, answer_at) in requests {
             push(&mut pending, client, counter, answer_at);
         }
@@ -579,8 +577,7 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "at least one request buffer")]
     fn missing_buffers_are_refused() {
-        PendingRequests::new([]);
+        assert!(PendingRequests::new([]).is_none());
     }
 }

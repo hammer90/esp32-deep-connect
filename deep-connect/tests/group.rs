@@ -41,6 +41,7 @@ fn server_with(air: &Air, server: u8, channel: u8, frame_buffers: usize) -> Test
         request_buffers(CLIENTS.len()),
         frame_queue(frame_buffers),
     )
+    .unwrap()
     .with_group(GROUP_KEY, GroupConfig::default())
     .unwrap()
 }
@@ -563,6 +564,7 @@ fn servers_with_another_key_are_ignored() {
         request_buffers(1),
         frame_queue(FRAME_BUFFERS),
     )
+    .unwrap()
     .with_group(Key::new([8; 32]), GroupConfig::default())
     .unwrap();
     let foreign = EchoServer::spawn(foreign);

@@ -131,6 +131,7 @@ pub fn wake_up_as<'s>(
         state,
         frame_queue(FRAME_BUFFERS),
     )
+    .unwrap()
 }
 
 pub fn exchange_within(

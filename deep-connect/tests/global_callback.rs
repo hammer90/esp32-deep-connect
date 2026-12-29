@@ -67,15 +67,18 @@ fn run_driver(air: &Air, sender: MacAddress, is_stopped: &AtomicBool) -> Vec<Del
 #[test]
 fn frames_reach_the_client_through_the_global_callback() {
     let air = Air::default();
-    let _server = EchoServer::spawn(Server::new(
-        air.radio(SERVER, CHANNEL),
-        SoftwareAes,
-        TestRandom,
-        NETWORK,
-        vec![Peer::new(7, KEY)],
-        request_buffers(1),
-        frame_queue(FRAME_BUFFERS),
-    ));
+    let _server = EchoServer::spawn(
+        Server::new(
+            air.radio(SERVER, CHANNEL),
+            SoftwareAes,
+            TestRandom,
+            NETWORK,
+            vec![Peer::new(7, KEY)],
+            request_buffers(1),
+            frame_queue(FRAME_BUFFERS),
+        )
+        .unwrap(),
+    );
     let state = ClientState::uninited();
     let is_stopped = AtomicBool::new(false);
     assert_eq!(on_frame(b"nobody is registered", RSSI), Delivery::Unknown);
@@ -91,7 +94,8 @@ fn frames_reach_the_client_through_the_global_callback() {
         credentials,
         &state,
         frame_queue(4),
-    );
+    )
+    .unwrap();
 
     let (response, deliveries) = scope(|scope| {
         let driver = scope.spawn(|| run_driver(&air, SERVER, &is_stopped));
@@ -122,7 +126,8 @@ fn serve(air: &Air, network: NetworkId, requests: usize, response: &[u8]) -> Vec
         [Peer::new(7, KEY)],
         request_buffers(1),
         frame_queue(4),
-    );
+    )
+    .unwrap();
     let mut buffer = [0; MAX_PAYLOAD_LEN];
     (0..requests)
         .map(|_| {
@@ -146,7 +151,8 @@ fn exchange(air: &Air, network: NetworkId, state: &ClientState, request: &[u8]) 
         credentials,
         state,
         frame_queue(4),
-    );
+    )
+    .unwrap();
     if !client.is_channel_known() {
         while client.scan(DWELL_MS).unwrap().is_none() {}
     }

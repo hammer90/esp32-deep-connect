@@ -36,9 +36,7 @@ pub struct Client<'s, R, C, G> {
 }
 
 impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
-    /// # Panics
-    ///
-    /// If `frames` is already used by another client or server
+    /// Fails if `frames` is already used by another client or server.
     pub fn new(
         radio: R,
         cipher: C,
@@ -46,19 +44,19 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
         credentials: Credentials,
         state: &'s ClientState,
         frames: &'static FrameQueue,
-    ) -> Self {
+    ) -> Result<Self, Error<R::Error>> {
         let filter = ReceiveFilter {
             network: credentials.network,
             client: Some(credentials.client),
         };
-        Self {
-            transport: Transport::new(radio, cipher, random, filter, frames),
+        Ok(Self {
+            transport: Transport::new(radio, cipher, random, filter, frames)?,
             credentials,
             state,
             tuned_to: None,
             challenge: NO_CHALLENGE,
             oldest_pending: state.sequence().counter.saturating_add(1),
-        }
+        })
     }
 
     pub fn is_channel_known(&self) -> bool {

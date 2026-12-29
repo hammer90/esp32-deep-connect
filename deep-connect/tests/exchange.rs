@@ -5,7 +5,7 @@ use std::{collections::HashSet, thread, time::Duration};
 use common::*;
 use deep_connect::{
     simulation::{frame_queue, Air, AirFrame, SoftwareAes, TestRandom},
-    ClientState, Error, Key, MacAddress, Peer, Server, MAX_PAYLOAD_LEN,
+    Client, ClientState, Credentials, Error, Key, MacAddress, Peer, Server, MAX_PAYLOAD_LEN,
 };
 
 const SERVER: MacAddress = [2, 0, 0, 0, 0, 2];
@@ -31,6 +31,7 @@ fn server(air: &Air, key: Key) -> TestServer {
         request_buffers(3),
         frame_queue(FRAME_BUFFERS),
     )
+    .unwrap()
 }
 
 fn exchange(client: &mut TestClient, request: &[u8]) -> Option<Vec<u8>> {
@@ -57,6 +58,58 @@ fn inject_all_on(air: &Air, channel: u8, frames: &[AirFrame]) {
     for frame in frames {
         air.inject(channel, &frame.data);
     }
+}
+
+#[test]
+fn server_without_request_buffer_is_refused() {
+    let server = Server::new(
+        Air::default().radio(SERVER, SERVER_CHANNEL),
+        SoftwareAes,
+        TestRandom,
+        NETWORK,
+        vec![],
+        request_buffers(0),
+        frame_queue(FRAME_BUFFERS),
+    );
+
+    assert_eq!(server.err(), Some(Error::NoRequestBuffer));
+}
+
+#[test]
+fn frame_queue_is_used_by_a_single_client_or_server() {
+    let air = Air::default();
+    let frames = frame_queue(FRAME_BUFFERS);
+    let state = ClientState::uninited();
+    let new_client = || {
+        let credentials = Credentials {
+            network: NETWORK,
+            client: 7,
+            key: KEY,
+        };
+        let radio = air.radio(CLIENT, 1);
+        Client::new(radio, SoftwareAes, TestRandom, credentials, &state, frames)
+    };
+    let new_server = || {
+        let radio = air.radio(SERVER, SERVER_CHANNEL);
+        let buffers = request_buffers(1);
+        Server::new(
+            radio,
+            SoftwareAes,
+            TestRandom,
+            NETWORK,
+            vec![],
+            buffers,
+            frames,
+        )
+    };
+
+    let client = new_client().unwrap();
+    assert_eq!(new_client().err(), Some(Error::FrameQueueInUse));
+    assert_eq!(new_server().err(), Some(Error::FrameQueueInUse));
+    drop(client);
+
+    let _server = new_server().unwrap();
+    assert_eq!(new_client().err(), Some(Error::FrameQueueInUse));
 }
 
 #[test]

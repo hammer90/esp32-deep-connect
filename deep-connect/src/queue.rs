@@ -190,18 +190,18 @@ pub(crate) struct Inbox {
 }
 
 impl Inbox {
-    pub fn open(queue: &'static FrameQueue, filter: &ReceiveFilter) -> Self {
-        assert!(
-            !queue.is_claimed.swap(true, Ordering::Acquire),
-            "the frame queue is already used by another client or server"
-        );
+    /// Returns `None` if the queue is already used by another client or server
+    pub fn open(queue: &'static FrameQueue, filter: &ReceiveFilter) -> Option<Self> {
+        if queue.is_claimed.swap(true, Ordering::Acquire) {
+            return None;
+        }
         for buffer in queue.buffers {
             buffer.forget();
         }
         queue.next_push.store(0, Ordering::Relaxed);
         queue.next_pop.store(0, Ordering::Relaxed);
         queue.activate(filter);
-        Self { queue }
+        Some(Self { queue })
     }
 
     pub fn frames(&self) -> &'static FrameQueue {
@@ -291,7 +291,7 @@ mod test {
             network: NETWORK,
             client,
         };
-        Inbox::open(queue, &filter)
+        Inbox::open(queue, &filter).unwrap()
     }
 
     fn frame(counter: u32) -> Vec<u8> {
@@ -433,12 +433,20 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "already used")]
     fn queue_is_not_shared() {
         let queue = queue();
-        let _inbox = open(queue);
+        let filter = ReceiveFilter {
+            network: NETWORK,
+            client: None,
+        };
+        let mut inbox = open(queue);
 
-        open(queue);
+        assert!(Inbox::open(queue, &filter).is_none());
+
+        assert_eq!(push(queue, &frame(1)), Delivery::Queued);
+        assert_eq!(pop(&mut inbox), Some(frame(1)));
+        drop(inbox);
+        assert!(Inbox::open(queue, &filter).is_some());
     }
 
     #[test]

@@ -71,9 +71,7 @@ where
     /// `frames` keeps everything received between two calls of [`Server::receive`], so it needs a
     /// buffer for each frame which might arrive while the application is busy with a request.
     ///
-    /// # Panics
-    ///
-    /// Without any buffer or if `frames` is already used by another client or server
+    /// Fails without any buffer or if `frames` is already used by another client or server.
     pub fn new(
         radio: R,
         cipher: C,
@@ -82,19 +80,19 @@ where
         peers: P,
         buffers: Q,
         frames: &'static FrameQueue,
-    ) -> Self {
+    ) -> Result<Self, Error<R::Error>> {
         let filter = ReceiveFilter {
             network,
             client: None,
         };
-        Self {
-            transport: Transport::new(radio, cipher, random, filter, frames),
+        Ok(Self {
+            transport: Transport::new(radio, cipher, random, filter, frames)?,
             network,
             peers,
             sequence: Sequence::uninited(),
             group: None,
-            pending: PendingRequests::new(buffers),
-        }
+            pending: PendingRequests::new(buffers).ok_or(Error::NoRequestBuffer)?,
+        })
     }
 
     /// Shares the clients with all servers on the same channel using this key, up to
