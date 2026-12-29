@@ -23,8 +23,7 @@ let mut client = EspClient::new(EspRadio::start()?, EspAes::default(), EspRandom
 if !client.is_channel_known() {
     client.scan(60)?;
 }
-client.send(&request)?;
-if client.receive(&request, &mut response, 1_000)?.is_none() {
+if client.exchange(&request, &mut response, 1_000)?.is_none() {
     // up to the application, e.g. scan and try again
 }
 ```
@@ -143,7 +142,8 @@ client                                      server
 - On the server `Server::receive` returns a `ReplyTo` along with each request. It is the context of the request and has to be passed to `Server::respond`, which takes the receiver, the key and the reference of the response from it. The server itself does not remember which requests are still unanswered, so the application may answer later or in another order, or drop the `ReplyTo` to not answer at all.
 - `respond` consumes the `ReplyTo`, so a request can't be answered twice by accident. See [below](#several-responses) for more than one response.
 - The response is encrypted and authenticated together with the session of the client, and contains the counter as reference. So it can't be used for another client, session or request.
-- On the client there is no such context: `Client::receive` accepts the response to any request sent by this instance which is not settled yet. A response settles its request and all earlier ones, further responses to them are dropped. If a request is sent again, the late response to the first try is therefore accepted as well.
+- On the client `Client::exchange` sends the request and waits for its response, so without a response it is unknown whether the server received the request. A lost frame is not sent again, this is up to the application.
+- `Client::exchange` accepts the response to any request sent by this instance which is not settled yet. A response settles its request and all earlier ones, further responses to them are dropped. If the application tries again, the late response to the first try is therefore accepted as well.
 - `reply_to` is only missing if there are [several servers](#multiple-servers) and another one answers.
 
 ### Messages in parts
@@ -157,7 +157,7 @@ A server can answer a request with more than one frame, e.g. to deliver bulky da
 ```
 client                      server
   | -------- Request -------> |
-  | <--- PartialResponse ---- |   Response::is_partial is set, call receive again
+  | <--- PartialResponse ---- |   Response::is_partial is set, call next_response
   | <--- PartialResponse ---- |
   | <------- Response ------- |   settles the request
 ```
@@ -166,7 +166,7 @@ There is neither a number nor an acknowledgement or a flow control: each respons
 
 #### Request in parts
 
-A request not fitting into a single frame is passed as several slices to `Client::send_parts`, and with the same ones to `Client::receive_for_parts`:
+A request not fitting into a single frame is passed as several slices to `Client::exchange_parts`:
 
 ```
 client                      server
@@ -217,7 +217,7 @@ client                      server
 2. The client repeats its request with these bytes as reference. This needs the key, and a recorded frame can't contain them, as they did not exist yet.
 3. The server compares them, forgets the challenge and stores the new session together with its counter. From then on an increasing counter is sufficient.
 
-`Client::receive` does this on its own. A challenge received by a scan is answered by the next request, which saves the additional round trip.
+`Client::exchange` does this on its own. A challenge received by a scan is answered by the next request, which saves the additional round trip.
 
 A challenge has no timeout: the server repeats the same one until it is answered, so frames replayed by somebody else can't invalidate the challenge a client is just answering.
 

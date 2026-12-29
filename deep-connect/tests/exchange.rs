@@ -1,6 +1,6 @@
 mod common;
 
-use std::{collections::HashSet, thread};
+use std::{collections::HashSet, thread, time::Duration};
 
 use common::*;
 use deep_connect::{
@@ -34,13 +34,11 @@ fn server(air: &Air, key: Key) -> TestServer {
 }
 
 fn exchange(client: &mut TestClient, request: &[u8]) -> Option<Vec<u8>> {
-    client.send(request).unwrap();
-    receive(client, request)
+    exchange_parts(client, &[request])
 }
 
 fn exchange_parts(client: &mut TestClient, parts: &[&[u8]]) -> Option<Vec<u8>> {
-    client.send_parts(parts).unwrap();
-    receive_within(client, parts, TIMEOUT_MS)
+    exchange_within(client, parts, TIMEOUT_MS)
 }
 
 fn connected_state(air: &Air) -> ClientState {
@@ -52,8 +50,12 @@ fn connected_state(air: &Air) -> ClientState {
 }
 
 fn inject_all(air: &Air, frames: &[AirFrame]) {
+    inject_all_on(air, SERVER_CHANNEL, frames);
+}
+
+fn inject_all_on(air: &Air, channel: u8, frames: &[AirFrame]) {
     for frame in frames {
-        air.inject(SERVER_CHANNEL, &frame.data);
+        air.inject(channel, &frame.data);
     }
 }
 
@@ -64,7 +66,10 @@ fn channel_is_unknown_without_scan() {
     let mut client = wake_up(&air, &state);
 
     assert!(!client.is_channel_known());
-    assert_eq!(client.send(b"request"), Err(Error::UnknownChannel));
+    assert_eq!(
+        client.exchange(b"request", &mut [], TIMEOUT_MS),
+        Err(Error::UnknownChannel)
+    );
     assert!(air.log().is_empty());
 }
 
@@ -164,18 +169,16 @@ fn lost_request_can_be_sent_again() {
 }
 
 #[test]
-fn response_to_an_earlier_try_is_accepted_once() {
+fn late_response_to_an_earlier_try_is_accepted_once() {
     let air = Air::default();
-    let _server = EchoServer::start(&air);
+    let _server = EchoServer::spawn_slow(server(&air, KEY), Duration::from_millis(100));
     let state = connected_state(&air);
     let mut client = wake_up(&air, &state);
 
-    client.send(b"abc").unwrap();
-    client.send(b"def").unwrap();
+    assert_eq!(exchange_within(&mut client, &[b"abc"], 20), None);
 
-    assert_eq!(receive(&mut client, b"def"), Some(b"cba".to_vec()));
-    assert_eq!(receive(&mut client, b"def"), Some(b"fed".to_vec()));
-    assert_eq!(receive(&mut client, b"def"), None);
+    assert_eq!(exchange(&mut client, b"def"), Some(b"cba".to_vec()));
+    assert_eq!(exchange(&mut client, b"ghi"), Some(b"fed".to_vec()));
 }
 
 #[test]
@@ -187,7 +190,7 @@ fn replayed_requests_are_ignored() {
 
     inject_all(&air, &sent_by(&recorded, CLIENT));
 
-    thread::sleep(std::time::Duration::from_millis(50));
+    thread::sleep(Duration::from_millis(50));
     assert_eq!(server.stop(), [b"first"]);
     assert_eq!(air.log().len(), recorded.len());
 }
@@ -204,7 +207,7 @@ fn requests_replayed_to_a_restarted_server_are_not_delivered() {
     inject_all(&air, &recorded);
     inject_all(&air, &recorded);
 
-    thread::sleep(std::time::Duration::from_millis(50));
+    thread::sleep(Duration::from_millis(50));
     assert_eq!(server.stop(), Vec::<Vec<u8>>::new());
 }
 
@@ -233,17 +236,22 @@ fn replayed_responses_are_ignored() {
     server.stop();
     let recorded = sent_by(&air.log(), SERVER);
 
-    for state in [state, ClientState::uninited()] {
-        let mut client = wake_up(&air, &state);
-        let _ = client.scan(1);
-        let _ = client.send(b"abc");
+    let replay_on_all_channels = || {
         for channel in 1..=13 {
-            for frame in &recorded {
-                air.inject(channel, &frame.data);
-            }
+            inject_all_on(&air, channel, &recorded);
         }
-        assert_eq!(receive(&mut client, b"abc"), None);
-    }
+    };
+
+    let mut client = wake_up(&air, &state);
+    replay_on_all_channels();
+    assert_eq!(client.scan(1), Ok(None));
+    replay_on_all_channels();
+    assert_eq!(exchange(&mut client, b"abc"), None);
+
+    let state = ClientState::uninited();
+    let mut client = wake_up(&air, &state);
+    replay_on_all_channels();
+    assert_eq!(client.scan(1), Ok(None));
 }
 
 #[test]
@@ -270,7 +278,7 @@ fn payload_is_limited_to_a_single_frame() {
     response.reverse();
     assert_eq!(response, request);
     assert_eq!(
-        client.send(&[0; MAX_PAYLOAD_LEN + 1]),
+        client.exchange(&[0; MAX_PAYLOAD_LEN + 1], &mut [], TIMEOUT_MS),
         Err(Error::PayloadTooLong)
     );
 }
@@ -315,7 +323,7 @@ fn restarted_server_is_convinced_by_repeating_all_parts_once() {
     let frames = &air.log()[frames_before..];
     assert_eq!(sent_by(frames, CLIENT).len(), 4);
     assert_eq!(sent_by(frames, SERVER).len(), 2);
-    assert_eq!(receive(&mut client, b"abcd"), None);
+    assert_eq!(client.next_response(&mut [0; 4], TIMEOUT_MS), Ok(None));
     assert_eq!(server.stop(), [b"abcd"]);
 }
 
@@ -340,7 +348,8 @@ fn nothing_is_sent_if_a_part_is_too_long() {
     let state = connected_state(&air);
     let frames_before = air.log().len();
 
-    let result = wake_up(&air, &state).send_parts(&[b"ab", &[0; MAX_PAYLOAD_LEN + 1]]);
+    let parts: [&[u8]; 2] = [b"ab", &[0; MAX_PAYLOAD_LEN + 1]];
+    let result = wake_up(&air, &state).exchange_parts(&parts, &mut [], TIMEOUT_MS);
 
     assert_eq!(result, Err(Error::PayloadTooLong));
     assert_eq!(air.log().len(), frames_before);
@@ -383,9 +392,17 @@ fn respond_with_parts(air: &Air) -> thread::JoinHandle<()> {
     })
 }
 
-fn receive_part(client: &mut TestClient) -> Option<(Vec<u8>, bool)> {
+type Part = Option<(Vec<u8>, bool)>;
+
+fn first_part(client: &mut TestClient, request: &[u8]) -> Part {
     let mut buffer = [0; MAX_PAYLOAD_LEN];
-    let response = client.receive(b"abc", &mut buffer, TIMEOUT_MS).unwrap()?;
+    let response = client.exchange(request, &mut buffer, TIMEOUT_MS).unwrap()?;
+    Some((buffer[..response.len].to_vec(), response.is_partial))
+}
+
+fn next_part(client: &mut TestClient) -> Part {
+    let mut buffer = [0; MAX_PAYLOAD_LEN];
+    let response = client.next_response(&mut buffer, TIMEOUT_MS).unwrap()?;
     Some((buffer[..response.len].to_vec(), response.is_partial))
 }
 
@@ -397,17 +414,15 @@ fn request_is_pending_until_the_last_response() {
     let mut client = wake_up(&air, &state);
     client.scan(DWELL_MS).unwrap();
 
-    client.send(b"abc").unwrap();
+    let first = first_part(&mut client, b"abc");
 
-    assert_eq!(receive_part(&mut client), Some((b"a".to_vec(), true)));
-    assert_eq!(receive_part(&mut client), Some((b"bb".to_vec(), true)));
-    assert_eq!(receive_part(&mut client), Some((b"ccc".to_vec(), false)));
+    assert_eq!(first, Some((b"a".to_vec(), true)));
+    assert_eq!(next_part(&mut client), Some((b"bb".to_vec(), true)));
+    assert_eq!(next_part(&mut client), Some((b"ccc".to_vec(), false)));
     server.join().unwrap();
 
-    for frame in sent_by(&air.log(), SERVER) {
-        air.inject(SERVER_CHANNEL, &frame.data);
-    }
-    assert_eq!(receive_part(&mut client), None);
+    inject_all(&air, &sent_by(&air.log(), SERVER));
+    assert_eq!(next_part(&mut client), None);
 }
 
 #[test]
@@ -418,11 +433,12 @@ fn later_request_keeps_the_partially_answered_one_pending() {
     let mut client = wake_up(&air, &state);
     client.scan(DWELL_MS).unwrap();
 
-    client.send(b"abc").unwrap();
+    let first = first_part(&mut client, b"abc");
+    assert_eq!(first, Some((b"a".to_vec(), true)));
     server.join().unwrap();
-    assert_eq!(receive_part(&mut client), Some((b"a".to_vec(), true)));
-    client.send(b"def").unwrap();
 
-    assert_eq!(receive_part(&mut client), Some((b"bb".to_vec(), true)));
-    assert_eq!(receive_part(&mut client), Some((b"ccc".to_vec(), false)));
+    let next = first_part(&mut client, b"def");
+
+    assert_eq!(next, Some((b"bb".to_vec(), true)));
+    assert_eq!(next_part(&mut client), Some((b"ccc".to_vec(), false)));
 }

@@ -16,6 +16,12 @@ pub struct Response {
     pub is_partial: bool,
 }
 
+enum Answer {
+    Response(Response),
+    /// The request has to be repeated to prove the session
+    Challenge,
+}
+
 /// Sends requests on the last known channel and waits for their responses.
 ///
 /// Only responses to requests of the same instance are accepted, so create a new one per wake up.
@@ -59,91 +65,62 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
         self.state.channel().is_some()
     }
 
-    /// Sends the request on the last known channel without checking for a server first
-    pub fn send(&mut self, request: &[u8]) -> Result<(), Error<R::Error>> {
-        self.send_parts(&[request])
-    }
-
-    /// Like [`Client::send`] for a request which does not fit into a single frame, each part is
-    /// limited to [`MAX_PAYLOAD_LEN`]. Use [`Client::receive_for_parts`] to wait for the response.
-    ///
-    /// The server returns the joined parts as a single request, or nothing if one of them got lost.
-    /// It needs a [`RequestBuffer`](crate::RequestBuffer) for each part.
-    pub fn send_parts(&mut self, parts: &[&[u8]]) -> Result<(), Error<R::Error>> {
-        if parts.iter().any(|part| part.len() > MAX_PAYLOAD_LEN) {
-            return Err(Error::PayloadTooLong);
-        }
-        let channel = self.state.channel().ok_or(Error::UnknownChannel)?;
-        self.tune_to(channel)?;
-        let server = self.state.server().unwrap_or(BROADCAST);
-        for (index, part) in parts.iter().enumerate() {
-            let kind = Kind::from_request_part(RequestPart {
-                is_first: index == 0,
-                is_last: index + 1 == parts.len(),
-            });
-            self.transmit(server, kind, part)?;
-        }
-        Ok(())
-    }
-
-    /// Waits for the response to `request`, which has to be the one passed to [`Client::send`].
+    /// Sends the request on the last known channel and waits for the response, `None` if there was
+    /// none in time. Nothing is repeated because of a lost frame, that is up to the caller.
     ///
     /// A server which does not know the session of this client, e.g. after a restart of one of
-    /// them, asks for a proof that the request is not a replay, `request` is sent again then.
-    /// A response not fitting into `response` is dropped.
+    /// them, asks for a proof that the request is not a replay, it is sent again then.
     ///
-    /// After a [partial](Response::is_partial) response call it again for the next one.
-    pub fn receive(
+    /// The late response to an earlier request without one is returned as well, which allows to
+    /// simply try again. A response not fitting into `response` is dropped.
+    ///
+    /// Use [`Client::next_response`] after a [partial](Response::is_partial) one.
+    pub fn exchange(
         &mut self,
         request: &[u8],
         response: &mut [u8],
         timeout_ms: u32,
     ) -> Result<Option<Response>, Error<R::Error>> {
-        self.receive_for_parts(&[request], response, timeout_ms)
+        self.exchange_parts(&[request], response, timeout_ms)
     }
 
-    /// Like [`Client::receive`], `parts` have to be the ones passed to [`Client::send_parts`]
-    pub fn receive_for_parts(
+    /// Like [`Client::exchange`] for a request which does not fit into a single frame, each part is
+    /// limited to [`MAX_PAYLOAD_LEN`].
+    ///
+    /// The server returns the joined parts as a single request, or nothing if one of them got lost.
+    /// It needs a [`RequestBuffer`](crate::RequestBuffer) for each part.
+    pub fn exchange_parts(
         &mut self,
         parts: &[&[u8]],
         response: &mut [u8],
         timeout_ms: u32,
     ) -> Result<Option<Response>, Error<R::Error>> {
+        self.send_parts(parts)?;
         let deadline = self.transport.deadline(timeout_ms);
-        while let Some(incoming) = self.next_answer(deadline)? {
-            match incoming.message.kind {
-                Kind::Welcome => {
-                    self.accept_welcome(&incoming);
-                    if self.challenge != NO_CHALLENGE {
-                        self.send_parts(parts)?;
-                    }
-                }
-                kind @ (Kind::Response | Kind::PartialResponse) => {
-                    let is_partial = kind == Kind::PartialResponse;
-                    if is_partial {
-                        self.forget_requests_before(&incoming);
-                    } else {
-                        self.settle(&incoming);
-                    }
-                    if let Some(channel) = self.state.channel() {
-                        // another server might have taken over
-                        self.state.set_server(channel, incoming.header.sender);
-                    }
-                    let payload = self.transport.payload(&incoming);
-                    let Some(target) = response.get_mut(..payload.len()) else {
-                        continue;
-                    };
-                    target.copy_from_slice(payload);
-                    return Ok(Some(Response {
-                        len: payload.len(),
-                        rssi: incoming.rssi,
-                        is_partial,
-                    }));
-                }
-                _ => {}
+        loop {
+            match self.receive_answer(response, deadline)? {
+                Some(Answer::Challenge) => self.send_parts(parts)?,
+                Some(Answer::Response(response)) => return Ok(Some(response)),
+                None => return Ok(None),
             }
         }
-        Ok(None)
+    }
+
+    /// Waits for the response following a [partial](Response::is_partial) one
+    pub fn next_response(
+        &mut self,
+        response: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<Option<Response>, Error<R::Error>> {
+        let deadline = self.transport.deadline(timeout_ms);
+        loop {
+            match self.receive_answer(response, deadline)? {
+                // kept for the next request
+                Some(Answer::Challenge) => {}
+                Some(Answer::Response(response)) => return Ok(Some(response)),
+                None => return Ok(None),
+            }
+        }
     }
 
     /// Looks for a server on all channels, waiting up to `dwell_ms` on each of them, and remembers
@@ -163,6 +140,64 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
                     self.accept_welcome(&incoming);
                     return Ok(self.state.channel());
                 }
+            }
+        }
+        Ok(None)
+    }
+
+    fn send_parts(&mut self, parts: &[&[u8]]) -> Result<(), Error<R::Error>> {
+        if parts.iter().any(|part| part.len() > MAX_PAYLOAD_LEN) {
+            return Err(Error::PayloadTooLong);
+        }
+        let channel = self.state.channel().ok_or(Error::UnknownChannel)?;
+        self.tune_to(channel)?;
+        let server = self.state.server().unwrap_or(BROADCAST);
+        for (index, part) in parts.iter().enumerate() {
+            let kind = Kind::from_request_part(RequestPart {
+                is_first: index == 0,
+                is_last: index + 1 == parts.len(),
+            });
+            self.transmit(server, kind, part)?;
+        }
+        Ok(())
+    }
+
+    fn receive_answer(
+        &mut self,
+        response: &mut [u8],
+        deadline: u64,
+    ) -> Result<Option<Answer>, R::Error> {
+        while let Some(incoming) = self.next_answer(deadline)? {
+            match incoming.message.kind {
+                Kind::Welcome => {
+                    self.accept_welcome(&incoming);
+                    if self.challenge != NO_CHALLENGE {
+                        return Ok(Some(Answer::Challenge));
+                    }
+                }
+                kind @ (Kind::Response | Kind::PartialResponse) => {
+                    let is_partial = kind == Kind::PartialResponse;
+                    if is_partial {
+                        self.forget_requests_before(&incoming);
+                    } else {
+                        self.settle(&incoming);
+                    }
+                    if let Some(channel) = self.state.channel() {
+                        // another server might have taken over
+                        self.state.set_server(channel, incoming.header.sender);
+                    }
+                    let payload = self.transport.payload(&incoming);
+                    let Some(target) = response.get_mut(..payload.len()) else {
+                        continue;
+                    };
+                    target.copy_from_slice(payload);
+                    return Ok(Some(Answer::Response(Response {
+                        len: payload.len(),
+                        rssi: incoming.rssi,
+                        is_partial,
+                    })));
+                }
+                _ => {}
             }
         }
         Ok(None)

@@ -253,6 +253,10 @@ impl Radio for EspRadio {
     }
 
     fn wait(&mut self, frames: &FrameQueue, timeout_ms: u32) -> Result<(), Self::Error> {
+        let timeout = Duration::from_millis(timeout_ms.into());
+        let _ = FRAME_QUEUED
+            .wait_timeout_while(queue_check(), timeout, |()| frames.is_empty())
+            .unwrap_or_else(PoisonError::into_inner);
         let failure = transmissions().unreported_failure.take();
         if let Some(failure) = failure {
             warn!("frame not acknowledged, sent for {:?}", failure.duration);
@@ -261,10 +265,6 @@ impl Radio for EspRadio {
         if lost_frames > 0 {
             warn!("{} frames lost, all buffers were in use", lost_frames);
         }
-        let timeout = Duration::from_millis(timeout_ms.into());
-        let _ = FRAME_QUEUED
-            .wait_timeout_while(queue_check(), timeout, |()| frames.is_empty())
-            .unwrap_or_else(PoisonError::into_inner);
         Ok(())
     }
 

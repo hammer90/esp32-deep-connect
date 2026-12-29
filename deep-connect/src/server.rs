@@ -65,7 +65,7 @@ where
     /// `buffers` keep the requests received by a secondary server of a group while it waits for the
     /// responses of the primary one, so one per client is recommended. If all of them are in use,
     /// the oldest request is returned early. A single buffer is sufficient without a group.
-    /// Requests sent with [`Client::send_parts`](crate::Client::send_parts) need one for each part,
+    /// Requests sent with [`Client::exchange_parts`](crate::Client::exchange_parts) need one for each part,
     /// so add some for them.
     ///
     /// `frames` keeps everything received between two calls of [`Server::receive`], so it needs a

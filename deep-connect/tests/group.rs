@@ -4,7 +4,8 @@ mod common;
 
 use std::{
     collections::HashSet,
-    thread::sleep,
+    sync::Barrier,
+    thread::{self, sleep},
     time::{Duration, Instant},
 };
 
@@ -88,8 +89,7 @@ fn start_slow_group(
 }
 
 fn exchange(client: &mut TestClient, request: &[u8]) -> Option<Vec<u8>> {
-    client.send(request).unwrap();
-    receive_within(client, &[request], PATIENCE_MS)
+    exchange_within(client, &[request], PATIENCE_MS)
 }
 
 fn connect(air: &Air, state: &ClientState) {
@@ -119,19 +119,29 @@ fn address_of_client(client: u8) -> MacAddress {
     [2, 0, 0, 0, 2, client]
 }
 
-fn send_together(clients: &mut [TestClient]) -> Vec<Vec<u8>> {
+/// Returns the requests, all of them are sent at about the same time
+fn exchange_together(clients: &mut [TestClient]) -> Vec<Vec<u8>> {
     let requests: Vec<_> = CLIENTS.map(|client| vec![client, 0]).into();
-    for (client, request) in clients.iter_mut().zip(&requests) {
-        client.send(request).unwrap();
-    }
+    let start = Barrier::new(clients.len());
+    thread::scope(|scope| {
+        for (client, request) in clients.iter_mut().zip(&requests) {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                let response = exchange(client, request);
+                assert_eq!(response, Some(vec![request[1], request[0]]));
+            });
+        }
+    });
     requests
 }
 
-fn assert_all_answered(clients: &mut [TestClient], requests: &[Vec<u8>]) {
-    for (client, request) in clients.iter_mut().zip(requests) {
-        let response = receive_within(client, &[request], PATIENCE_MS);
-        assert_eq!(response, Some(vec![request[1], request[0]]));
-    }
+/// The order of requests sent together is random
+fn ends_with_all(received: &[Vec<u8>], requests: &[Vec<u8>]) -> bool {
+    let first = received.len().saturating_sub(requests.len());
+    let mut last = received[first..].to_vec();
+    last.sort();
+    last == requests
 }
 
 fn frames_to_client(air: &Air) -> usize {
@@ -207,8 +217,7 @@ fn all_servers_join_the_parts_but_only_one_answers() {
     let mut client = wake_up(&air, &state);
     let parts: [&[u8]; 3] = [b"ab", b"cd", b"ef"];
 
-    client.send_parts(&parts).unwrap();
-    let response = receive_within(&mut client, &parts, PATIENCE_MS);
+    let response = exchange_within(&mut client, &parts, PATIENCE_MS);
 
     assert_eq!(response, Some(b"fedcba".to_vec()));
     wait_simulated(2);
@@ -288,16 +297,15 @@ fn crash_is_not_noticed_by_clients_sending_together() {
     primary.stop();
     let frames_before = frames_to_each_client(&air);
 
-    let requests = send_together(&mut clients);
+    let requests = exchange_together(&mut clients);
 
-    assert_all_answered(&mut clients, &requests);
     wait_simulated(1);
     assert_eq!(
         frames_to_each_client(&air),
         frames_before.map(|count| count + 1)
     );
     for secondary in secondaries {
-        assert!(secondary.stop().ends_with(&requests));
+        assert!(ends_with_all(&secondary.stop(), &requests));
     }
 }
 
@@ -310,16 +318,15 @@ fn slow_primary_answers_clients_sending_together_alone() {
     let mut clients = connected_clients(&air, &states);
     let frames_before = frames_to_each_client(&air);
 
-    let requests = send_together(&mut clients);
+    let requests = exchange_together(&mut clients);
 
-    assert_all_answered(&mut clients, &requests);
     wait_simulated(1);
     assert_eq!(
         frames_to_each_client(&air),
         frames_before.map(|count| count + 1)
     );
     for server in secondaries.into_iter().chain([primary]) {
-        assert!(server.stop().ends_with(&requests));
+        assert!(ends_with_all(&server.stop(), &requests));
     }
 }
 
@@ -335,10 +342,9 @@ fn repetitions_by_the_hardware_do_not_displace_other_clients() {
     let states = [const { ClientState::uninited() }; CLIENTS.len()];
     let mut clients = connected_clients(&air, &states);
 
-    let requests = send_together(&mut clients);
+    let requests = exchange_together(&mut clients);
 
-    assert_all_answered(&mut clients, &requests);
-    assert!(server.stop().ends_with(&requests));
+    assert!(ends_with_all(&server.stop(), &requests));
 }
 
 #[test]
@@ -349,11 +355,10 @@ fn slow_secondary_notices_the_responses_of_the_primary() {
     let mut clients = connected_clients(&air, &states);
     let frames_before = frames_to_each_client(&air);
 
-    let requests = send_together(&mut clients);
+    let requests = exchange_together(&mut clients);
 
-    assert_all_answered(&mut clients, &requests);
     wait_until("requests are lost", || {
-        secondaries[0].requests().ends_with(&requests)
+        ends_with_all(&secondaries[0].requests(), &requests)
     });
     wait_simulated(1);
     assert_eq!(
@@ -376,7 +381,7 @@ fn secondary_loses_no_request_of_a_burst() {
     let mut client = wake_up(&air, &state);
 
     for request in 0..BURST {
-        client.send(&[request]).unwrap();
+        exchange_within(&mut client, &[&[request]], 0);
     }
 
     wait_until("requests are lost", || {

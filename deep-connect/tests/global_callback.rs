@@ -97,9 +97,7 @@ fn frames_reach_the_client_through_the_global_callback() {
         let driver = scope.spawn(|| run_driver(&air, SERVER, &is_stopped));
         let channel = client.scan(DWELL_MS);
         let mut response = [0; 3];
-        let received = client
-            .send(b"abc")
-            .and_then(|()| client.receive(b"abc", &mut response, TIMEOUT_MS));
+        let received = client.exchange(b"abc", &mut response, TIMEOUT_MS);
         is_stopped.store(true, Ordering::Relaxed);
         assert_eq!(channel, Ok(Some(CHANNEL)));
         assert!(received.unwrap().is_some());
@@ -152,8 +150,7 @@ fn exchange(air: &Air, network: NetworkId, state: &ClientState, request: &[u8]) 
     if !client.is_channel_known() {
         while client.scan(DWELL_MS).unwrap().is_none() {}
     }
-    client.send(request).unwrap();
-    receive_within(&mut client, &[request], 5_000).unwrap()
+    exchange_within(&mut client, &[request], 5_000).unwrap()
 }
 
 #[test]

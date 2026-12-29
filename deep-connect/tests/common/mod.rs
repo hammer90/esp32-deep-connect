@@ -133,18 +133,14 @@ pub fn wake_up_as<'s>(
     )
 }
 
-pub fn receive(client: &mut TestClient, request: &[u8]) -> Option<Vec<u8>> {
-    receive_within(client, &[request], TIMEOUT_MS)
-}
-
-pub fn receive_within(
+pub fn exchange_within(
     client: &mut TestClient,
     parts: &[&[u8]],
     timeout_ms: u32,
 ) -> Option<Vec<u8>> {
     let mut buffer = [0; MAX_PAYLOAD_LEN];
     client
-        .receive_for_parts(parts, &mut buffer, timeout_ms)
+        .exchange_parts(parts, &mut buffer, timeout_ms)
         .unwrap()
         .map(|response| {
             assert_eq!(response.rssi, RSSI);
