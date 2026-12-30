@@ -1,11 +1,18 @@
 mod common;
 
-use std::{collections::HashSet, thread, time::Duration};
+use std::{
+    collections::HashSet,
+    slice,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
 
 use common::*;
 use deep_connect::{
     simulation::{frame_queue, Air, AirFrame, SoftwareAes, TestRandom},
-    Client, ClientState, Credentials, Error, Key, MacAddress, Peer, Server, MAX_PAYLOAD_LEN,
+    Block, BlockCipher, Client, ClientState, Credentials, Error, Key, MacAddress, Peer, Server,
+    MAX_PAYLOAD_LEN,
 };
 
 const SERVER: MacAddress = [2, 0, 0, 0, 0, 2];
@@ -57,6 +64,71 @@ fn inject_all(air: &Air, frames: &[AirFrame]) {
 fn inject_all_on(air: &Air, channel: u8, frames: &[AirFrame]) {
     for frame in frames {
         air.inject(channel, &frame.data);
+    }
+}
+
+/// Slower than the frames of an attacker arrive
+struct SlowAes;
+
+impl BlockCipher for SlowAes {
+    fn encrypt_block(&mut self, key: &Key, block: &mut Block) {
+        thread::sleep(Duration::from_micros(200));
+        SoftwareAes.encrypt_block(key, block);
+    }
+}
+
+/// Returns the duration of an exchange without an answer of the server
+fn exchange_during_flood(air: &Air, state: &ClientState, frame: &AirFrame) -> Duration {
+    const MAX_FLOOD: Duration = Duration::from_secs(3);
+
+    let credentials = Credentials {
+        network: NETWORK,
+        client: 7,
+        key: KEY,
+    };
+    let mut client = Client::new(
+        air.radio(CLIENT, SERVER_CHANNEL),
+        SlowAes,
+        TestRandom,
+        credentials,
+        state,
+        frame_queue(4),
+    )
+    .unwrap();
+    let is_finished = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let start = Instant::now();
+            while !is_finished.load(Ordering::Relaxed) && start.elapsed() < MAX_FLOOD {
+                inject_all(air, slice::from_ref(frame));
+                thread::sleep(Duration::from_micros(50));
+            }
+        });
+        let start = Instant::now();
+        let response = client.exchange(b"request", &mut [0; 8], TIMEOUT_MS);
+        let duration = start.elapsed();
+        is_finished.store(true, Ordering::Relaxed);
+        assert_eq!(response, Ok(None));
+        duration
+    })
+}
+
+#[test]
+fn flood_of_useless_frames_does_not_extend_the_timeout() {
+    let air = Air::default();
+    let server = EchoServer::start(&air);
+    let state = connected_state(&air);
+    server.stop();
+    let recorded = sent_by(&air.log(), SERVER).pop().unwrap();
+    let mut forged = recorded.clone();
+    *forged.data.last_mut().unwrap() ^= 1;
+
+    for frame in [recorded, forged] {
+        let duration = exchange_during_flood(&air, &state, &frame);
+
+        let timeout = Duration::from_millis(TIMEOUT_MS.into());
+        assert!(duration >= timeout, "{:?}", duration);
+        assert!(duration < 2 * timeout, "{:?}", duration);
     }
 }
 

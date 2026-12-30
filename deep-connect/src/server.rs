@@ -4,7 +4,7 @@ use crate::{
     peer::Freshness,
     pending::{PendingRequests, RequestBuffer},
     sequence::{Challenge, Sequence, Session, NO_CHALLENGE},
-    transport::{Incoming, Outgoing, Transport},
+    transport::{Deadline, Incoming, Outgoing, Transport},
     BlockCipher, Error, FrameQueue, Key, MacAddress, NetworkId, Peer, Radio, Random, Role,
 };
 
@@ -237,6 +237,7 @@ where
         loop {
             let peers = &*self.peers.as_mut();
             let group = self.group.as_ref();
+            let deadline = Deadline::AfterQueue(deadline);
             let incoming = self.transport.receive(deadline, |header| {
                 if let Some(group) = group.filter(|_| header.client == SERVERS) {
                     return Some(group.context());

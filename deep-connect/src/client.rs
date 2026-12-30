@@ -3,7 +3,7 @@ use core::marker::PhantomData;
 use crate::{
     frame::{Context, Direction, Kind, MessageHeader, ReceiveFilter, RequestPart, BROADCAST},
     sequence::{Challenge, NO_CHALLENGE, NO_SESSION},
-    transport::{Incoming, Outgoing, Transport},
+    transport::{Deadline, Incoming, Outgoing, Transport},
     BlockCipher, ClientState, Credentials, Error, FrameQueue, MacAddress, Radio, Random,
     MAX_PAYLOAD_LEN,
 };
@@ -87,6 +87,9 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
     /// A server which does not know the session of this client, e.g. after a restart of one of
     /// them, asks for a proof that the request is not a replay, it is sent again then.
     ///
+    /// The timeout includes the time to send the request. It is only exceeded by the last steps
+    /// started before, so sending the request or decrypting a single frame.
+    ///
     /// The late response to an earlier request without one is returned as well, which allows to
     /// simply try again. A response not fitting into `response` is dropped.
     ///
@@ -111,8 +114,8 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
         response: &mut [u8],
         timeout_ms: u32,
     ) -> Result<Option<Response>, Error<R::Error>> {
-        self.send_parts(parts)?;
         let deadline = self.transport.deadline(timeout_ms);
+        self.send_parts(parts)?;
         loop {
             match self.receive_answer(response, deadline)? {
                 Some(Answer::Challenge) => self.send_parts(parts)?,
@@ -122,7 +125,8 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
         }
     }
 
-    /// Waits for the response following a [partial](Response::is_partial) one
+    /// Waits for the response following a [partial](Response::is_partial) one, a timeout of 0 never
+    /// returns any.
     pub fn next_response(
         &mut self,
         response: &mut [u8],
@@ -265,7 +269,7 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
             return Ok(None);
         }
         loop {
-            let incoming = self.transport.receive(deadline, |_| {
+            let incoming = self.transport.receive(Deadline::Strict(deadline), |_| {
                 Some(Context {
                     key: &self.credentials.key,
                     direction: Direction::ToClient,

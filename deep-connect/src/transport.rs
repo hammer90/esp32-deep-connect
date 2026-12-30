@@ -62,6 +62,15 @@ pub(crate) struct Incoming {
     pub rssi: i8,
 }
 
+/// What happens to the frames still in the queue when the time is over
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Deadline {
+    /// They stay there, so a flood of useless frames does not extend the timeout
+    Strict(u64),
+    /// They are processed before
+    AfterQueue(u64),
+}
+
 /// The parts which are the same for both directions
 pub(crate) struct Transport<R, C, G> {
     pub radio: R,
@@ -130,16 +139,19 @@ impl<R: Radio, C: BlockCipher, G: Random> Transport<R, C, G> {
         Ok(self.radio.send(&self.frame[..len])?)
     }
 
-    /// Returns the next authentic frame, the ones without a context are dropped. Already received
-    /// frames are returned even if the deadline is over.
+    /// Returns the next authentic frame, the ones without a context are dropped
     pub fn receive<'k>(
         &mut self,
-        deadline: u64,
+        deadline: Deadline,
         context_of: impl Fn(&Header) -> Option<Context<'k>>,
     ) -> Result<Option<Incoming>, R::Error> {
+        let (Deadline::Strict(end) | Deadline::AfterQueue(end)) = deadline;
         loop {
+            let remaining = end.saturating_sub(self.radio.now_ms());
+            if remaining == 0 && matches!(deadline, Deadline::Strict(_)) {
+                return Ok(None);
+            }
             let Some(received) = self.inbox.pop(&mut self.frame) else {
-                let remaining = deadline.saturating_sub(self.radio.now_ms());
                 if remaining == 0 {
                     return Ok(None);
                 }

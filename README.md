@@ -158,6 +158,7 @@ client                                      server
 - `respond` consumes the `ReplyTo`, so a request can't be answered twice by accident. See [below](#several-responses) for more than one response.
 - The response is encrypted and authenticated together with the session of the client, and contains the counter as reference. So it can't be used for another client, session or request.
 - On the client `Client::exchange` sends the request and waits for its response, so without a response it is unknown whether the server received the request. A lost frame is not sent again, this is up to the application.
+- The timeout is close to the longest time `Client::exchange` takes, even if somebody floods the client with useless frames: nothing is decrypted anymore after it, and the frames still in the `FrameQueue` are left to the next call. `Server::receive` in contrast processes all received frames first, as a server is awake anyway.
 - `Client::exchange` accepts the response to any request sent by this instance which is not settled yet. A response settles its request and all earlier ones, further responses to them are dropped. If the application tries again, the late response to the first try is therefore accepted as well.
 - `reply_to` is only missing if there are [several servers](#multiple-servers) and another one answers.
 
