@@ -9,6 +9,9 @@ const NO_CHANNEL: u32 = 0;
 ///
 /// It must either survive completely or start again as [`ClientState::uninited`], an outdated copy
 /// (e.g. restored from flash) would reuse nonces.
+///
+/// It is only `Sync` to be usable as a `static`. Clients in different threads must not share it, as
+/// they would reuse nonces as well.
 #[derive(Debug)]
 pub struct ClientState {
     session: [AtomicU32; 2],
@@ -25,6 +28,16 @@ impl ClientState {
             channel: AtomicU32::new(NO_CHANNEL),
             server: [const { AtomicU32::new(0) }; 2],
         }
+    }
+
+    /// State for the same client in a [derived](crate::NetworkId::derived) network of the same
+    /// server, which is reached without a scan. Everything else is independent of this state.
+    pub fn derived(&self) -> Self {
+        let derived = Self::uninited();
+        if let (Some(channel), Some(server)) = (self.channel(), self.server()) {
+            derived.set_server(channel, server);
+        }
+        derived
     }
 
     /// Channel of the last answer
@@ -98,5 +111,29 @@ mod test {
         assert_eq!(state.channel(), Some(13));
         assert_eq!(state.server(), Some([1, 2, 3, 4, 5, 6]));
         assert_eq!(state.sequence(), sequence);
+    }
+
+    #[test]
+    fn derived_knows_the_server_but_no_session() {
+        let state = ClientState::uninited();
+        state.set_server(13, [1, 2, 3, 4, 5, 6]);
+        state.set_sequence(Sequence {
+            session: [1, 2, 3, 4, 5, 6, 7, 8],
+            counter: 9,
+        });
+
+        let derived = state.derived();
+
+        assert_eq!(derived.channel(), Some(13));
+        assert_eq!(derived.server(), Some([1, 2, 3, 4, 5, 6]));
+        assert_eq!(derived.sequence(), Sequence::uninited());
+    }
+
+    #[test]
+    fn derived_of_uninited_knows_nothing() {
+        let derived = ClientState::uninited().derived();
+
+        assert_eq!(derived.channel(), None);
+        assert_eq!(derived.server(), None);
     }
 }

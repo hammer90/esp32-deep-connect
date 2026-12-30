@@ -4,7 +4,8 @@
 //! powered station only pays for the message itself. Everything specific to the hardware is passed
 //! in as [`Radio`], [`BlockCipher`] and [`Random`].
 //!
-//! A message has to fit into a single frame, see [`MAX_PAYLOAD_LEN`].
+//! A message has to fit into a single frame, see [`MAX_PAYLOAD_LEN`], unless it is explicitly sent
+//! in parts, see [`Client::exchange_parts`] and [`Server::respond_partially`].
 //!
 //! See the README for the frame format and the security properties.
 #![cfg_attr(not(any(test, feature = "simulation")), no_std)]

@@ -4,6 +4,7 @@ mod common;
 
 use std::{
     convert::Infallible,
+    ops::Range,
     sync::atomic::{AtomicBool, Ordering},
     thread::{scope, sleep},
     time::Duration,
@@ -19,6 +20,9 @@ use deep_connect::{
 
 const SERVER: MacAddress = [2, 0, 0, 0, 0, 2];
 const CHANNEL: u8 = 6;
+const RECEIVER: Range<usize> = 4..10;
+const BSSID: Range<usize> = 16..22;
+const SESSION: Range<usize> = 32..40;
 
 /// Receives like the hardware, so by a callback which knows nothing about the client
 struct CallbackRadio(SimulatedRadio);
@@ -173,8 +177,7 @@ fn servers_of_different_networks_share_the_global_callback() {
         scope.spawn(|| run_driver(&air, CLIENT, &is_stopped));
 
         assert_eq!(exchange(&air, main, &state, b"1"), b"main");
-        // the state of the main network is sufficient to reach the derived one without a scan
-        assert_eq!(exchange(&air, derived, &state, b"2"), b"derived");
+        assert_eq!(exchange(&air, derived, &state.derived(), b"2"), b"derived");
         assert_eq!(exchange(&air, main, &state, b"3"), b"main");
 
         let requests = (main_server.join().unwrap(), derived_server.join().unwrap());
@@ -184,4 +187,17 @@ fn servers_of_different_networks_share_the_global_callback() {
 
     assert_eq!(main_requests, [b"1", b"3"]);
     assert_eq!(derived_requests, [b"2"]);
+    let frames = sent_by(&air.log(), CLIENT);
+    let (main_frames, derived_frames): (Vec<_>, Vec<_>) = frames
+        .iter()
+        .map(|frame| frame.data.as_slice())
+        .partition(|frame| frame[BSSID].starts_with(main.as_bytes()));
+    assert!(derived_frames.iter().all(|frame| frame[RECEIVER] == SERVER));
+    let main_session = &main_frames[0][SESSION];
+    assert!(main_frames
+        .iter()
+        .all(|frame| &frame[SESSION] == main_session));
+    assert!(derived_frames
+        .iter()
+        .all(|frame| &frame[SESSION] != main_session));
 }

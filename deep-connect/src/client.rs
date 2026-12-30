@@ -1,3 +1,5 @@
+use core::marker::PhantomData;
+
 use crate::{
     frame::{Context, Direction, Kind, MessageHeader, ReceiveFilter, RequestPart, BROADCAST},
     sequence::{Challenge, NO_CHALLENGE, NO_SESSION},
@@ -25,6 +27,19 @@ enum Answer {
 /// Sends requests on the last known channel and waits for their responses.
 ///
 /// Only responses to requests of the same instance are accepted, so create a new one per wake up.
+///
+/// A client stays in the thread which created it:
+///
+/// ```compile_fail,E0277
+/// fn assert_send<T: Send>() {}
+///
+/// fn move_to_another_thread<R: Send, C: Send, G: Send>() {
+///     assert_send::<deep_connect::Client<R, C, G>>();
+/// }
+/// ```
+///
+/// The compiler can't detect clients of several threads which share a [`ClientState`], never do
+/// that.
 pub struct Client<'s, R, C, G> {
     transport: Transport<R, C, G>,
     credentials: Credentials,
@@ -33,6 +48,8 @@ pub struct Client<'s, R, C, G> {
     challenge: Challenge,
     /// Counter of the oldest request which can still be answered
     oldest_pending: u32,
+    /// Neither `Send` nor `Sync`, as the update of `state` is not atomic
+    bound_to_thread: PhantomData<*const ()>,
 }
 
 impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
@@ -56,6 +73,7 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
             tuned_to: None,
             challenge: NO_CHALLENGE,
             oldest_pending: state.sequence().counter.saturating_add(1),
+            bound_to_thread: PhantomData,
         })
     }
 

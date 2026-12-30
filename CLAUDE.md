@@ -54,7 +54,7 @@ The README describes the frame format, the exchange, the security properties and
 
 ### Invariants
 
-- A nonce consists of direction, session and counter and must never be used twice with the same key. Each frame has to use the next `Sequence`, and `Client` stores it in `ClientState` before sending.
+- A nonce consists of direction, session and counter and must never be used twice with the same key. Each frame has to use the next `Sequence`, and `Client` stores it in `ClientState` before sending. This is not atomic: `Client` is not `Send`, and clients in different threads must not share a `ClientState`. A derived network gets its own by `ClientState::derived`.
 - `ClientState` lives in the RTC memory and `FrameQueue` in a `static`. Both consist of atomics with a `const` constructor.
 - `PeerState::merge` must not depend on the order, otherwise the servers of a group end up with different states.
 - `unsafe` is denied in `deep-connect`, the only exception is `load_registered` in `queue.rs`.

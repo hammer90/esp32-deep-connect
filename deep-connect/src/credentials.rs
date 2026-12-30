@@ -108,7 +108,8 @@ pub struct Credentials {
 }
 
 impl Credentials {
-    /// The same client in the [derived](NetworkId::derived) network
+    /// The same client in the [derived](NetworkId::derived) network, to be used with a
+    /// [derived state](crate::ClientState::derived)
     pub fn derived(&self, id: u16) -> Self {
         Self {
             network: self.network.derived(id),

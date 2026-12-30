@@ -103,18 +103,19 @@ fn connect_client(client: &mut TestClient) {
     assert_eq!(exchange(client, b"first"), Some(b"tsrif".to_vec()));
 }
 
-fn connected_clients<'s>(
-    air: &Air,
-    states: &'s [ClientState; CLIENTS.len()],
-) -> Vec<TestClient<'s>> {
-    let mut clients: Vec<_> = CLIENTS
-        .into_iter()
-        .zip(states)
-        .map(|(client, state)| wake_up_as(client, address_of_client(client), air, state))
-        .collect();
-    clients.iter_mut().for_each(connect_client);
+/// One for each of the [`CLIENTS`]
+fn connected_states(air: &Air) -> [ClientState; CLIENTS.len()] {
+    let states = CLIENTS.map(|client| {
+        let state = ClientState::uninited();
+        connect_client(&mut wake_up_group_client(client, air, &state));
+        state
+    });
     wait_simulated(2);
-    clients
+    states
+}
+
+fn wake_up_group_client<'s>(client: u8, air: &Air, state: &'s ClientState) -> TestClient<'s> {
+    wake_up_as(client, address_of_client(client), air, state)
 }
 
 fn address_of_client(client: u8) -> MacAddress {
@@ -122,15 +123,16 @@ fn address_of_client(client: u8) -> MacAddress {
 }
 
 /// Returns the requests, all of them are sent at about the same time
-fn exchange_together(clients: &mut [TestClient]) -> Vec<Vec<u8>> {
+fn exchange_together(air: &Air, states: &[ClientState; CLIENTS.len()]) -> Vec<Vec<u8>> {
     let requests: Vec<_> = CLIENTS.map(|client| vec![client, 0]).into();
-    let start = Barrier::new(clients.len());
+    let start = Barrier::new(CLIENTS.len());
     thread::scope(|scope| {
-        for (client, request) in clients.iter_mut().zip(&requests) {
+        for ((client, state), request) in CLIENTS.into_iter().zip(states).zip(&requests) {
             let start = &start;
             scope.spawn(move || {
+                let mut client = wake_up_group_client(client, air, state);
                 start.wait();
-                let response = exchange(client, request);
+                let response = exchange(&mut client, request);
                 assert_eq!(response, Some(vec![request[1], request[0]]));
             });
         }
@@ -294,12 +296,11 @@ fn crash_is_not_noticed_by_a_connected_client() {
 fn crash_is_not_noticed_by_clients_sending_together() {
     let air = Air::accelerated(SPEED);
     let (primary, secondaries) = start_group(&air, [2, 3]);
-    let states = [const { ClientState::uninited() }; CLIENTS.len()];
-    let mut clients = connected_clients(&air, &states);
+    let states = connected_states(&air);
     primary.stop();
     let frames_before = frames_to_each_client(&air);
 
-    let requests = exchange_together(&mut clients);
+    let requests = exchange_together(&air, &states);
 
     wait_simulated(1);
     assert_eq!(
@@ -316,11 +317,10 @@ fn crash_is_not_noticed_by_clients_sending_together() {
 fn slow_primary_answers_clients_sending_together_alone() {
     let air = Air::accelerated(SPEED);
     let (primary, secondaries) = start_slow_group(&air, [2, 3], simulated_ms(150), Duration::ZERO);
-    let states = [const { ClientState::uninited() }; CLIENTS.len()];
-    let mut clients = connected_clients(&air, &states);
+    let states = connected_states(&air);
     let frames_before = frames_to_each_client(&air);
 
-    let requests = exchange_together(&mut clients);
+    let requests = exchange_together(&air, &states);
 
     wait_simulated(1);
     assert_eq!(
@@ -341,10 +341,9 @@ fn repetitions_by_the_hardware_do_not_displace_other_clients() {
         simulated_ms(200),
     );
     wait_until("no primary server", || server.is_primary());
-    let states = [const { ClientState::uninited() }; CLIENTS.len()];
-    let mut clients = connected_clients(&air, &states);
+    let states = connected_states(&air);
 
-    let requests = exchange_together(&mut clients);
+    let requests = exchange_together(&air, &states);
 
     assert!(ends_with_all(&server.stop(), &requests));
 }
@@ -353,11 +352,10 @@ fn repetitions_by_the_hardware_do_not_displace_other_clients() {
 fn slow_secondary_notices_the_responses_of_the_primary() {
     let air = Air::accelerated(SPEED);
     let (_primary, secondaries) = start_slow_group(&air, [2], Duration::ZERO, simulated_ms(400));
-    let states = [const { ClientState::uninited() }; CLIENTS.len()];
-    let mut clients = connected_clients(&air, &states);
+    let states = connected_states(&air);
     let frames_before = frames_to_each_client(&air);
 
-    let requests = exchange_together(&mut clients);
+    let requests = exchange_together(&air, &states);
 
     wait_until("requests are lost", || {
         ends_with_all(&secondaries[0].requests(), &requests)

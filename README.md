@@ -6,6 +6,14 @@ There is no scan, authentication, association or DHCP on each wake up, just one 
 - `deep-connect`: the protocol, `no_std`, without dynamic memory allocation or any dependency to the hardware
 - `esp32-deep-connect`: raw frames, AES accelerator and random numbers of the ESP32 based on [esp-idf-sys](https://crates.io/crates/esp-idf-sys)
 
+## One thread per `ClientState`
+
+The client is not made for several threads. `ClientState` contains the counter which makes each nonce unique, but its update is not atomic. **Clients in different threads must never use the same `ClientState`**: they would encrypt different messages with the same nonce, which reveals their content.
+
+- The compiler refuses to move a `Client` to another thread, but it can't detect this mistake: the state has to be a `static` to survive in the RTC memory, and each `static` is accessible from all threads.
+- Clients of the same thread can share a state one after the other, e.g. a new `Client` per wake up.
+- For a second network of the same server use a [derived state](#several-instances-on-one-device) instead of sharing the one of the main network.
+
 ## Usage
 
 Both sides need the same `NetworkId`, and each client has an id and a key of its own, which are distributed once.
@@ -79,7 +87,14 @@ let mut server = EspServer::new(EspRadio::start()?, EspAes::default(), EspRandom
 ```
 
 - Each one needs its own `FrameQueue` and `EspRadio`. `on_frame` splits the frames by `NetworkId` and client id, so they have to differ in at least one of them.
-- `NetworkId::derived` gives both sides another network by agreeing on 16 bits. Clients can use it with the same key and the same `ClientState`: they already know channel and address of the server, so there is no scan, but a new server asks for a [challenge](#challenge) first.
+- `NetworkId::derived` gives both sides another network by agreeing on 16 bits. Clients use it with the same key (`Credentials::derived`), but with a state of their own (`ClientState::derived`), which takes over channel and address of the server, so there is no scan, and starts a new session, so the server asks for a [challenge](#challenge) first:
+
+```rust
+let state = STATE.derived();
+let mut client = EspClient::new(EspRadio::start()?, EspAes::default(), EspRandom, credentials.derived(id), &state, &BULK_FRAMES)?;
+```
+
+- Derive the state again for each use instead of keeping it: later changes of the channel are not taken over in either direction, and it does not have to survive the deep sleep.
 - All of them share a single radio: a client which scans or uses another channel interrupts the others, and the options of `EspRadio` concern the whole device.
 
 ## Frames
@@ -245,7 +260,7 @@ A client does not listen for beacons instead of sending a `Hello`, because it wo
 ## Security
 
 - AES-256-CCM with a static key per client, 13 byte nonce and 8 byte tag like WPA2. The addresses are authenticated as well.
-- The nonce consists of direction, session and counter. The session is chosen randomly after each loss of `ClientState` (or restart of the server), so a nonce is never used twice. `ClientState` must not be restored from an outdated copy.
+- The nonce consists of direction, session and counter. The session is chosen randomly after each loss of `ClientState` (or restart of the server), so a nonce is never used twice. `ClientState` must not be restored from an outdated copy or [shared between threads](#one-thread-per-clientstate).
 - Requests: the server accepts only increasing counters within the known session. An unknown session has to be proven by a [challenge](#challenge) which can be used once, so a restart of either side costs one more round trip.
 - Responses: bound to session and counter of the request and accepted once by the `Client` instance which sent it. A `PartialResponse` can be replayed as long as the last response to the same request is missing.
 - Not covered: there is no forward secrecy, whoever knows a key can also decrypt recorded messages. Client id, length and time of the messages are visible, and jamming is always possible.
