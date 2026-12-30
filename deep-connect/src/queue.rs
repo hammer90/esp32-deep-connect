@@ -49,9 +49,9 @@ impl FrameBuffer {
         }
     }
 
+    /// Otherwise the same frame would be a repetition
     fn forget(&self) {
         self.len.store(0, Ordering::Relaxed);
-        self.is_queued.store(false, Ordering::Release);
     }
 
     /// Also true for a frame which has been taken out of the queue already
@@ -148,14 +148,17 @@ impl FrameQueue {
             return Delivery::Repeated;
         }
         let index = self.next_push.load(Ordering::Relaxed);
-        let buffer = &self.buffers[index];
-        if buffer.is_queued.load(Ordering::Acquire) {
+        if self.buffers[index].is_queued.load(Ordering::Acquire) {
             return Delivery::Lost;
         }
-        buffer.write(frame, rssi);
+        self.push_at(index, frame, rssi);
+        Delivery::Queued
+    }
+
+    fn push_at(&self, index: usize, frame: &[u8], rssi: i8) {
+        self.buffers[index].write(frame, rssi);
         self.next_push
             .store((index + 1) % self.buffers.len(), Ordering::Relaxed);
-        Delivery::Queued
     }
 
     fn filter(&self) -> Option<ReceiveFilter> {
@@ -195,13 +198,33 @@ impl Inbox {
         if queue.is_claimed.swap(true, Ordering::Acquire) {
             return None;
         }
-        for buffer in queue.buffers {
+        let mut inbox = Self { queue };
+        inbox.discard_all();
+        queue.activate(filter);
+        Some(inbox)
+    }
+
+    /// The driver might still be writing a frame of the previous owner, so its position must not be
+    /// changed. This frame is queued afterwards.
+    fn discard_all(&mut self) {
+        while !self.queue.is_empty() {
+            let index = self.advance();
+            self.queue.buffers[index]
+                .is_queued
+                .store(false, Ordering::Release);
+        }
+        for buffer in self.queue.buffers {
             buffer.forget();
         }
-        queue.next_push.store(0, Ordering::Relaxed);
-        queue.next_pop.store(0, Ordering::Relaxed);
-        queue.activate(filter);
-        Some(Self { queue })
+    }
+
+    /// Returns the previous position
+    fn advance(&mut self) -> usize {
+        let index = self.queue.next_pop.load(Ordering::Relaxed);
+        self.queue
+            .next_pop
+            .store((index + 1) % self.queue.buffers.len(), Ordering::Relaxed);
+        index
     }
 
     pub fn frames(&self) -> &'static FrameQueue {
@@ -211,9 +234,7 @@ impl Inbox {
     pub fn pop(&mut self, target: &mut [u8; MAX_FRAME_LEN]) -> Option<ReceivedFrame> {
         let index = self.queue.next_pop.load(Ordering::Relaxed);
         let received = self.queue.buffers[index].take(target)?;
-        self.queue
-            .next_pop
-            .store((index + 1) % self.queue.buffers.len(), Ordering::Relaxed);
+        self.advance();
         Some(received)
     }
 }
@@ -416,6 +437,25 @@ mod test {
         assert_eq!(pop(&mut inbox), None);
         assert_eq!(push(queue, &frame(1)), Delivery::Queued);
         assert_eq!(pop(&mut inbox), Some(frame(1)));
+    }
+
+    #[test]
+    fn frame_finished_after_a_reopening_does_not_block_later_ones() {
+        let queue = queue();
+        let mut inbox = open(queue);
+        assert_eq!(push(queue, &frame(1)), Delivery::Queued);
+        assert_eq!(pop(&mut inbox), Some(frame(1)));
+        let index_known_by_driver = queue.next_push.load(Ordering::Relaxed);
+
+        drop(inbox);
+        let mut inbox = open(queue);
+        queue.push_at(index_known_by_driver, &frame(2), RSSI);
+
+        assert_eq!(pop(&mut inbox), Some(frame(2)));
+        for counter in 3..3 + 2 * BUFFERS as u32 {
+            assert_eq!(push(queue, &frame(counter)), Delivery::Queued);
+            assert_eq!(pop(&mut inbox), Some(frame(counter)));
+        }
     }
 
     #[test]

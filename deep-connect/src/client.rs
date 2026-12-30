@@ -44,7 +44,6 @@ pub struct Client<'s, R, C, G> {
     transport: Transport<R, C, G>,
     credentials: Credentials,
     state: &'s ClientState,
-    tuned_to: Option<u8>,
     challenge: Challenge,
     /// Counter of the oldest request which can still be answered
     oldest_pending: u32,
@@ -70,7 +69,6 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
             transport: Transport::new(radio, cipher, random, filter, frames)?,
             credentials,
             state,
-            tuned_to: None,
             challenge: NO_CHALLENGE,
             oldest_pending: state.sequence().counter.saturating_add(1),
             bound_to_thread: PhantomData,
@@ -224,10 +222,9 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
     }
 
     fn tune_to(&mut self, channel: u8) -> Result<(), R::Error> {
-        if self.tuned_to != Some(channel) {
-            self.tuned_to = None;
+        // might be changed by others, as all instances share the hardware
+        if self.transport.radio.channel()? != channel {
             self.transport.radio.set_channel(channel)?;
-            self.tuned_to = Some(channel);
         }
         Ok(())
     }

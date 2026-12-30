@@ -184,6 +184,20 @@ fn frame_queue_is_used_by_a_single_client_or_server() {
     assert_eq!(new_client().err(), Some(Error::FrameQueueInUse));
 }
 
+/// All clients of a device share its radio
+#[test]
+fn channel_changed_by_another_client_is_restored() {
+    let air = Air::default();
+    let _server = EchoServer::start(&air);
+    let state = connected_state(&air);
+    let mut client = wake_up(&air, &state);
+    assert_eq!(exchange(&mut client, b"abc"), Some(b"cba".to_vec()));
+
+    air.move_station(CLIENT, 13);
+
+    assert_eq!(exchange(&mut client, b"def"), Some(b"fed".to_vec()));
+}
+
 #[test]
 fn channel_is_unknown_without_scan() {
     let air = Air::default();
