@@ -70,7 +70,7 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
             credentials,
             state,
             challenge: NO_CHALLENGE,
-            oldest_pending: state.sequence().counter.saturating_add(1),
+            oldest_pending: next_counter(state),
             bound_to_thread: PhantomData,
         })
     }
@@ -88,9 +88,15 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
     /// The timeout includes the time to send the request. It is only exceeded by the last steps
     /// started before, so sending the request or decrypting a single frame.
     ///
-    /// The late response to an earlier request without one is returned as well, which allows to
-    /// simply try again. One not fitting into `response` is lost and reported as
-    /// [`Error::ResponseTooLong`], as another try would not help.
+    /// The late response to an earlier request might arrive now, `discard_earlier_responses` tells
+    /// what to do with it:
+    /// - `true` for a new request: only its own response is returned. The requests before are given
+    ///   up for good, also for all following calls.
+    /// - `false` for another try: the response to one of the requests before is returned as well, as
+    ///   long as it is not given up. The caller can't tell which one is answered.
+    ///
+    /// A response not fitting into `response` is lost and reported as [`Error::ResponseTooLong`], as
+    /// another try would not help.
     ///
     /// Use [`Client::next_response`] after a [partial](Response::is_partial) one.
     pub fn exchange(
@@ -98,8 +104,9 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
         request: &[u8],
         response: &mut [u8],
         timeout_ms: u32,
+        discard_earlier_responses: bool,
     ) -> Result<Option<Response>, Error<R::Error>> {
-        self.exchange_parts(&[request], response, timeout_ms)
+        self.exchange_parts(&[request], response, timeout_ms, discard_earlier_responses)
     }
 
     /// Like [`Client::exchange`] for a request which does not fit into a single frame, each part is
@@ -112,7 +119,11 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
         parts: &[&[u8]],
         response: &mut [u8],
         timeout_ms: u32,
+        discard_earlier_responses: bool,
     ) -> Result<Option<Response>, Error<R::Error>> {
+        if discard_earlier_responses {
+            self.oldest_pending = next_counter(self.state);
+        }
         let deadline = self.transport.deadline(timeout_ms);
         self.send_parts(parts)?;
         loop {
@@ -303,4 +314,8 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
             self.challenge = challenge.try_into().unwrap_or(NO_CHALLENGE);
         }
     }
+}
+
+fn next_counter(state: &ClientState) -> u32 {
+    state.sequence().counter.saturating_add(1)
 }

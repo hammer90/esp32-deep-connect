@@ -31,8 +31,11 @@ let mut client = EspClient::new(EspRadio::start()?, EspAes::default(), EspRandom
 if !client.is_channel_known() {
     client.scan(60)?;
 }
-if client.exchange(&request, &mut response, 1_000)?.is_none() {
-    // up to the application, e.g. scan and try again
+// a new request, so the late responses to earlier ones are discarded
+if client.exchange(&request, &mut response, 1_000, true)?.is_none() {
+    // up to the application, e.g. try again and accept the late response to the first try as well,
+    // or look for the server by another scan
+    client.exchange(&request, &mut response, 1_000, false)?;
 }
 ```
 
@@ -159,7 +162,11 @@ client                                      server
 - The response is encrypted and authenticated together with the session of the client, and contains the counter as reference. So it can't be used for another client, session or request.
 - On the client `Client::exchange` sends the request and waits for its response, so without a response it is unknown whether the server received the request. A lost frame is not sent again, this is up to the application.
 - The timeout is close to the longest time `Client::exchange` takes, even if somebody floods the client with useless frames: nothing is decrypted anymore after it, and the frames still in the `FrameQueue` are left to the next call. `Server::receive` in contrast processes all received frames first, as a server is awake anyway.
-- `Client::exchange` accepts the response to any request sent by this instance which is not settled yet. A response settles its request and all earlier ones, further responses to them are dropped. If the application tries again, the late response to the first try is therefore accepted as well.
+- A response might arrive after the timeout, so during the next call of `Client::exchange`. The parameter `discard_earlier_responses` tells whether it is welcome:
+  - `true` is meant for a new request: only its own response is accepted. All earlier requests are given up, also for the following calls.
+  - `false` is meant for another try of the same request: the response to any request sent by this instance is accepted, unless it is given up or settled. The caller can't tell which one is answered.
+  - So after calls with `false`, `true` and `false` the last one accepts the responses to the second and third request, but not to the first one.
+- A response settles its request and all earlier ones, further responses to them are dropped. The answer to a [scan](#scan) does the same.
 - `reply_to` is only missing if there are [several servers](#multiple-servers) and another one answers.
 
 ### Messages in parts

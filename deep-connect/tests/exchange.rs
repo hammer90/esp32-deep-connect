@@ -110,7 +110,7 @@ fn exchange_during_flood(air: &Air, state: &ClientState, frame: &AirFrame) -> Du
             }
         });
         let start = Instant::now();
-        let response = client.exchange(b"request", &mut [0; 8], TIMEOUT_MS);
+        let response = client.exchange(b"request", &mut [0; 8], TIMEOUT_MS, true);
         let duration = start.elapsed();
         is_finished.store(true, Ordering::Relaxed);
         assert_eq!(response, Ok(None));
@@ -211,7 +211,7 @@ fn channel_is_unknown_without_scan() {
 
     assert!(!client.is_channel_known());
     assert_eq!(
-        client.exchange(b"request", &mut [], TIMEOUT_MS),
+        client.exchange(b"request", &mut [], TIMEOUT_MS, true),
         Err(Error::UnknownChannel)
     );
     assert!(air.log().is_empty());
@@ -326,6 +326,32 @@ fn late_response_to_an_earlier_try_is_accepted_once() {
 }
 
 #[test]
+fn discarded_responses_are_not_accepted_by_later_calls() {
+    const TOO_SHORT_MS: u32 = 20;
+    const PATIENCE_MS: u32 = 2_000;
+
+    let air = Air::default();
+    let _server = EchoServer::spawn_slow(server(&air, KEY), Duration::from_millis(100));
+    let state = connected_state(&air);
+    let mut client = wake_up(&air, &state);
+    let mut exchange = |request: &[u8; 3], timeout_ms, discard_earlier_responses| {
+        let mut buffer = [0; 3];
+        client
+            .exchange(request, &mut buffer, timeout_ms, discard_earlier_responses)
+            .unwrap()
+            .map(|_| buffer)
+    };
+
+    assert_eq!(exchange(b"abc", TOO_SHORT_MS, false), None);
+    assert_eq!(exchange(b"def", PATIENCE_MS, true), Some(*b"fed"));
+
+    assert_eq!(exchange(b"ghi", TOO_SHORT_MS, false), None);
+    assert_eq!(exchange(b"jkl", TOO_SHORT_MS, true), None);
+    assert_eq!(exchange(b"mno", PATIENCE_MS, false), Some(*b"lkj"));
+    assert_eq!(exchange(b"pqr", PATIENCE_MS, false), Some(*b"onm"));
+}
+
+#[test]
 fn replayed_requests_are_ignored() {
     let air = Air::default();
     let server = EchoServer::start(&air);
@@ -422,7 +448,7 @@ fn payload_is_limited_to_a_single_frame() {
     response.reverse();
     assert_eq!(response, request);
     assert_eq!(
-        client.exchange(&[0; MAX_PAYLOAD_LEN + 1], &mut [], TIMEOUT_MS),
+        client.exchange(&[0; MAX_PAYLOAD_LEN + 1], &mut [], TIMEOUT_MS, true),
         Err(Error::PayloadTooLong)
     );
 }
@@ -492,7 +518,7 @@ fn request_without_parts_is_refused() {
     let state = connected_state(&air);
     let frames_before = air.log().len();
 
-    let result = wake_up(&air, &state).exchange_parts(&[], &mut [], TIMEOUT_MS);
+    let result = wake_up(&air, &state).exchange_parts(&[], &mut [], TIMEOUT_MS, true);
 
     assert_eq!(result, Err(Error::NoRequestPart));
     assert_eq!(air.log().len(), frames_before);
@@ -505,7 +531,7 @@ fn response_exceeding_the_buffer_is_an_error() {
     let state = connected_state(&air);
     let mut client = wake_up(&air, &state);
 
-    let result = client.exchange(b"abc", &mut [0; 2], TIMEOUT_MS);
+    let result = client.exchange(b"abc", &mut [0; 2], TIMEOUT_MS, true);
 
     assert_eq!(result, Err(Error::ResponseTooLong));
     assert_eq!(exchange(&mut client, b"def"), Some(b"fed".to_vec()));
@@ -519,7 +545,7 @@ fn nothing_is_sent_if_a_part_is_too_long() {
     let frames_before = air.log().len();
 
     let parts: [&[u8]; 2] = [b"ab", &[0; MAX_PAYLOAD_LEN + 1]];
-    let result = wake_up(&air, &state).exchange_parts(&parts, &mut [], TIMEOUT_MS);
+    let result = wake_up(&air, &state).exchange_parts(&parts, &mut [], TIMEOUT_MS, true);
 
     assert_eq!(result, Err(Error::PayloadTooLong));
     assert_eq!(air.log().len(), frames_before);
@@ -566,7 +592,9 @@ type Part = Option<(Vec<u8>, bool)>;
 
 fn first_part(client: &mut TestClient, request: &[u8]) -> Part {
     let mut buffer = [0; MAX_PAYLOAD_LEN];
-    let response = client.exchange(request, &mut buffer, TIMEOUT_MS).unwrap()?;
+    let response = client
+        .exchange(request, &mut buffer, TIMEOUT_MS, false)
+        .unwrap()?;
     Some((buffer[..response.len].to_vec(), response.is_partial))
 }
 

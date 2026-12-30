@@ -105,7 +105,7 @@ fn frames_reach_the_client_through_the_global_callback() {
         let driver = scope.spawn(|| run_driver(&air, SERVER, &is_stopped));
         let channel = client.scan(DWELL_MS);
         let mut response = [0; 3];
-        let received = client.exchange(b"abc", &mut response, TIMEOUT_MS);
+        let received = client.exchange(b"abc", &mut response, TIMEOUT_MS, true);
         is_stopped.store(true, Ordering::Relaxed);
         assert_eq!(channel, Ok(Some(CHANNEL)));
         assert!(received.unwrap().is_some());

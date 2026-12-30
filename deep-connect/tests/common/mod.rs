@@ -143,7 +143,7 @@ pub fn exchange_within(
 ) -> Option<Vec<u8>> {
     let mut buffer = [0; MAX_PAYLOAD_LEN];
     client
-        .exchange_parts(parts, &mut buffer, timeout_ms)
+        .exchange_parts(parts, &mut buffer, timeout_ms, false)
         .unwrap()
         .map(|response| {
             assert_eq!(response.rssi, RSSI);
