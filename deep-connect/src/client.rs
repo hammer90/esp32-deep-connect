@@ -47,6 +47,8 @@ pub struct Client<'s, R, C, G> {
     challenge: Challenge,
     /// Counter of the oldest request which can still be answered
     oldest_pending: u32,
+    /// Counter of the last frame answered by a `Welcome`, as each of them is accepted once
+    last_welcomed: u32,
     /// Neither `Send` nor `Sync`, as the update of `state` is not atomic
     bound_to_thread: PhantomData<*const ()>,
 }
@@ -71,6 +73,7 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
             state,
             challenge: NO_CHALLENGE,
             oldest_pending: next_counter(state),
+            last_welcomed: 0,
             bound_to_thread: PhantomData,
         })
     }
@@ -155,6 +158,9 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
 
     /// Looks for a server on all channels, waiting up to `dwell_ms` on each of them, and remembers
     /// its channel. Returns `None` and keeps the last known channel if there was no answer.
+    ///
+    /// Responses to earlier requests are still accepted afterwards, but the ones arriving during the
+    /// scan get lost.
     pub fn scan(&mut self, dwell_ms: u32) -> Result<Option<u8>, Error<R::Error>> {
         let known = self.state.channel();
         let others = CHANNELS.filter(|channel| Some(*channel) != known);
@@ -265,6 +271,7 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
         self.state.set_sequence(sequence);
         if sequence.session != previous.session {
             self.oldest_pending = sequence.counter;
+            self.last_welcomed = 0;
         }
         let context = Context {
             key: &self.credentials.key,
@@ -289,10 +296,16 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
                 })
             })?;
             match incoming {
-                Some(incoming) if incoming.message.answered_counter() < self.oldest_pending => {}
+                Some(incoming) if !self.is_expected(&incoming.message) => {}
                 incoming => return Ok(incoming),
             }
         }
+    }
+
+    fn is_expected(&self, message: &MessageHeader) -> bool {
+        let counter = message.answered_counter();
+        let is_repeated = message.kind == Kind::Welcome && counter <= self.last_welcomed;
+        counter >= self.oldest_pending && !is_repeated
     }
 
     fn settle(&mut self, incoming: &Incoming) {
@@ -306,8 +319,9 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
         self.challenge = NO_CHALLENGE;
     }
 
+    /// The earlier requests stay pending, their responses might just be late
     fn accept_welcome(&mut self, incoming: &Incoming) {
-        self.settle(incoming);
+        self.last_welcomed = incoming.message.answered_counter();
         if let [channel, challenge @ ..] = self.transport.payload(incoming) {
             // a strong signal is also received on the neighbouring channels
             self.state.set_server(*channel, incoming.header.sender);

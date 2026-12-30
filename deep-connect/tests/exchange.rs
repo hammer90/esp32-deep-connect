@@ -352,6 +352,50 @@ fn discarded_responses_are_not_accepted_by_later_calls() {
 }
 
 #[test]
+fn late_response_is_accepted_after_a_scan() {
+    let air = Air::default();
+    let mut server = server(&air, KEY);
+    let server = thread::spawn(move || {
+        let requests = [(); 2].map(|()| {
+            let request = server.receive(&mut [0; 3], 10_000).unwrap().unwrap();
+            request.reply_to.unwrap()
+        });
+        for (response, reply_to) in [b"1", b"2"].into_iter().zip(requests) {
+            server.respond(reply_to, response).unwrap();
+        }
+    });
+    let state = ClientState::uninited();
+    let mut client = wake_up(&air, &state);
+    assert_eq!(client.scan(DWELL_MS), Ok(Some(SERVER_CHANNEL)));
+    assert_eq!(exchange(&mut client, b"abc"), None);
+
+    assert_eq!(client.scan(DWELL_MS), Ok(Some(SERVER_CHANNEL)));
+
+    assert_eq!(exchange(&mut client, b"def"), Some(b"1".to_vec()));
+    assert_eq!(exchange(&mut client, b"ghi"), Some(b"2".to_vec()));
+    server.join().unwrap();
+}
+
+/// Otherwise somebody else could make the client send its request again and again
+#[test]
+fn replayed_welcome_does_not_repeat_the_request() {
+    let air = Air::default();
+    let server = EchoServer::start(&air);
+    let state = ClientState::uninited();
+    let mut client = wake_up(&air, &state);
+    assert_eq!(client.scan(DWELL_MS), Ok(Some(SERVER_CHANNEL)));
+    server.stop();
+    let welcome = sent_by(&air.log(), SERVER);
+    let frames_before = air.log().len();
+
+    inject_all(&air, &welcome);
+    inject_all(&air, &welcome);
+
+    assert_eq!(exchange(&mut client, b"abc"), None);
+    assert_eq!(air.log().len(), frames_before + 1);
+}
+
+#[test]
 fn replayed_requests_are_ignored() {
     let air = Air::default();
     let server = EchoServer::start(&air);

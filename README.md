@@ -166,7 +166,7 @@ client                                      server
   - `true` is meant for a new request: only its own response is accepted. All earlier requests are given up, also for the following calls.
   - `false` is meant for another try of the same request: the response to any request sent by this instance is accepted, unless it is given up or settled. The caller can't tell which one is answered.
   - So after calls with `false`, `true` and `false` the last one accepts the responses to the second and third request, but not to the first one.
-- A response settles its request and all earlier ones, further responses to them are dropped. The answer to a [scan](#scan) does the same.
+- A response settles its request and all earlier ones, further responses to them are dropped. A [scan](#scan) leaves the requests open, only responses arriving while it is running get lost.
 - `reply_to` is only missing if there are [several servers](#multiple-servers) and another one answers.
 
 ### Messages in parts
