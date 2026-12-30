@@ -2,6 +2,7 @@ mod common;
 
 use std::{
     collections::HashSet,
+    num::NonZeroU8,
     slice,
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -17,6 +18,7 @@ use deep_connect::{
 
 const SERVER: MacAddress = [2, 0, 0, 0, 0, 2];
 const SERVER_CHANNEL: u8 = 6;
+const OTHER_CLIENT_ID: NonZeroU8 = NonZeroU8::new(6).unwrap();
 
 impl EchoServer {
     fn start(air: &Air) -> Self {
@@ -34,7 +36,10 @@ fn server(air: &Air, key: Key) -> TestServer {
         SoftwareAes,
         TestRandom,
         NETWORK,
-        vec![Peer::new(6, Key::new([6; 32])), Peer::new(7, key)],
+        vec![
+            Peer::new(OTHER_CLIENT_ID, Key::new([6; 32])),
+            Peer::new(CLIENT_ID, key),
+        ],
         request_buffers(3),
         frame_queue(FRAME_BUFFERS),
     )
@@ -83,7 +88,7 @@ fn exchange_during_flood(air: &Air, state: &ClientState, frame: &AirFrame) -> Du
 
     let credentials = Credentials {
         network: NETWORK,
-        client: 7,
+        client: CLIENT_ID,
         key: KEY,
     };
     let mut client = Client::new(
@@ -155,7 +160,7 @@ fn frame_queue_is_used_by_a_single_client_or_server() {
     let new_client = || {
         let credentials = Credentials {
             network: NETWORK,
-            client: 7,
+            client: CLIENT_ID,
             key: KEY,
         };
         let radio = air.radio(CLIENT, 1);

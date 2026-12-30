@@ -1,7 +1,7 @@
 //! Fresh requests which are not passed to the application yet, so further frames can be received
 //! while a secondary server waits for the responses of the primary one.
 
-use core::fmt;
+use core::{fmt, num::NonZeroU8};
 
 use crate::{
     frame::RequestPart,
@@ -151,7 +151,7 @@ impl<Q: AsMut<[RequestBuffer]>> PendingRequests<Q> {
     /// Another server answered this request, so the client does not wait for the responses to its
     /// earlier ones anymore. As a server answers one request after the other, it gets time for the
     /// remaining ones until `next_answer_at`.
-    pub fn settle(&mut self, client: u8, counter: u32, next_answer_at: u64) {
+    pub fn settle(&mut self, client: NonZeroU8, counter: u32, next_answer_at: u64) {
         // this server missed one of the parts
         self.drop_parts(|part| {
             !part.is_complete && part.reply_to.client == client && part.reply_to.counter <= counter
@@ -319,6 +319,10 @@ mod test {
         is_last: true,
     };
 
+    fn client(id: u8) -> NonZeroU8 {
+        NonZeroU8::new(id).unwrap()
+    }
+
     /// The payload of each request is its counter
     fn push(pending: &mut Pending, client: u8, counter: u8, answer_at: u64) {
         push_part(pending, client, counter, WHOLE, answer_at);
@@ -333,7 +337,7 @@ mod test {
         answer_at: u64,
     ) -> Option<Vec<u8>> {
         let reply_to = ReplyTo {
-            client,
+            client: self::client(client),
             address: [client; 6],
             session: [client; 8],
             counter: counter.into(),
@@ -370,7 +374,8 @@ mod test {
 
     fn summary(take: impl FnOnce(&mut [u8]) -> Option<Request>) -> Summary {
         let mut payload = [0; 1];
-        take(&mut payload).map(|request| (request.client, payload[0], request.reply_to.is_some()))
+        take(&mut payload)
+            .map(|request| (request.client.get(), payload[0], request.reply_to.is_some()))
     }
 
     fn unanswered(pending: &mut Pending, now: u64) -> Summary {
@@ -407,7 +412,7 @@ mod test {
     fn response_leaves_more_time_for_the_remaining_requests() {
         let mut pending = pending(&[(1, 5, 300), (2, 5, 310)]);
 
-        pending.settle(1, 5, 500);
+        pending.settle(client(1), 5, 500);
 
         assert_eq!(settled(&mut pending), Some((1, 5, false)));
         assert_eq!(settled(&mut pending), None);
@@ -418,7 +423,7 @@ mod test {
     fn response_settles_earlier_requests_of_the_same_client_only() {
         let mut pending = pending(&[(1, 4, 300), (2, 4, 300), (1, 5, 300), (1, 6, 300)]);
 
-        pending.settle(1, 5, 300);
+        pending.settle(client(1), 5, 300);
 
         assert_eq!(settled(&mut pending), Some((1, 4, false)));
         assert_eq!(settled(&mut pending), Some((1, 5, false)));
@@ -431,8 +436,8 @@ mod test {
     fn replayed_response_does_not_delay_the_answers() {
         let mut pending = pending(&[(1, 5, 300)]);
 
-        pending.settle(1, 4, 500);
-        pending.settle(2, 5, 500);
+        pending.settle(client(1), 4, 500);
+        pending.settle(client(2), 5, 500);
 
         assert_eq!(pending.next_answer_at(), Some(300));
     }
@@ -545,7 +550,7 @@ mod test {
         push_part(&mut pending, 1, 5, FIRST, 300);
         push_part(&mut pending, 2, 5, FIRST, 300);
 
-        pending.settle(1, 6, 300);
+        pending.settle(client(1), 6, 300);
 
         assert_eq!(used_buffers(&mut pending), 1);
         push_part(&mut pending, 2, 6, LAST, 300);

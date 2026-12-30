@@ -1,7 +1,7 @@
 //! Layout of the frames: a non-QoS 802.11 data frame outside of a distribution system, carrying
 //! the IEEE 802 local experimental EtherType, so other stations ignore it like any foreign network.
 
-use core::ops::Range;
+use core::{num::NonZeroU8, ops::Range};
 
 use crate::{
     ccm::{self, Nonce, NONCE_LEN, TAG_LEN},
@@ -108,7 +108,7 @@ impl Kind {
 pub(crate) struct ReceiveFilter {
     pub network: NetworkId,
     /// `None` accepts the frames of all clients
-    pub client: Option<u8>,
+    pub client: Option<NonZeroU8>,
 }
 
 impl ReceiveFilter {
@@ -118,7 +118,9 @@ impl ReceiveFilter {
         (MIN_FRAME_LEN..=MAX_FRAME_LEN).contains(&frame.len())
             && [frame[0], frame[1] & !FLAGS_SET_BY_HARDWARE] == FRAME_CONTROL
             && frame[NETWORK] == *self.network.as_bytes()
-            && self.client.is_none_or(|client| client == frame[CLIENT])
+            && self
+                .client
+                .is_none_or(|client| client.get() == frame[CLIENT])
             && frame[SNAP] == SNAP_HEADER
     }
 }
@@ -484,7 +486,7 @@ mod test {
         let accepts = |client| {
             ReceiveFilter {
                 network: NETWORK_ID,
-                client: Some(client),
+                client: NonZeroU8::new(client),
             }
             .accepts(&sealed(b"payload"))
         };

@@ -4,6 +4,7 @@ mod common;
 
 use std::{
     collections::HashSet,
+    num::NonZeroU8,
     sync::Barrier,
     thread::{self, sleep},
     time::{Duration, Instant},
@@ -37,7 +38,9 @@ fn server_with(air: &Air, server: u8, channel: u8, frame_buffers: usize) -> Test
         SoftwareAes,
         TestRandom,
         NETWORK,
-        CLIENTS.map(|client| Peer::new(client, KEY)).into(),
+        CLIENTS
+            .map(|client| Peer::new(client_id(client), KEY))
+            .into(),
         request_buffers(CLIENTS.len()),
         frame_queue(frame_buffers),
     )
@@ -115,7 +118,11 @@ fn connected_states(air: &Air) -> [ClientState; CLIENTS.len()] {
 }
 
 fn wake_up_group_client<'s>(client: u8, air: &Air, state: &'s ClientState) -> TestClient<'s> {
-    wake_up_as(client, address_of_client(client), air, state)
+    wake_up_as(client_id(client), address_of_client(client), air, state)
+}
+
+fn client_id(client: u8) -> NonZeroU8 {
+    NonZeroU8::new(client).unwrap()
 }
 
 fn address_of_client(client: u8) -> MacAddress {
@@ -579,24 +586,6 @@ fn invalid_config_is_refused() {
     let result = server_on(&Air::default(), 1, CHANNEL).with_group(GROUP_KEY, config);
 
     assert_eq!(result.err(), Some(Error::InvalidConfig));
-}
-
-#[test]
-fn client_with_the_id_of_the_servers_is_refused() {
-    let server = Server::new(
-        Air::default().radio(address(1), CHANNEL),
-        SoftwareAes,
-        TestRandom,
-        NETWORK,
-        vec![Peer::new(7, KEY), Peer::new(0, KEY)],
-        request_buffers(1),
-        frame_queue(FRAME_BUFFERS),
-    )
-    .unwrap();
-
-    let result = server.with_group(GROUP_KEY, GroupConfig::default());
-
-    assert_eq!(result.err(), Some(Error::ReservedClientId));
 }
 
 #[test]

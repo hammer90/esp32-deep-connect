@@ -77,7 +77,7 @@ fn frames_reach_the_client_through_the_global_callback() {
             SoftwareAes,
             TestRandom,
             NETWORK,
-            vec![Peer::new(7, KEY)],
+            vec![Peer::new(CLIENT_ID, KEY)],
             request_buffers(1),
             frame_queue(FRAME_BUFFERS),
         )
@@ -88,7 +88,7 @@ fn frames_reach_the_client_through_the_global_callback() {
     assert_eq!(on_frame(b"nobody is registered", RSSI), Delivery::Unknown);
     let credentials = Credentials {
         network: NETWORK,
-        client: 7,
+        client: CLIENT_ID,
         key: KEY,
     };
     let mut client = Client::new(
@@ -127,7 +127,7 @@ fn serve(air: &Air, network: NetworkId, requests: usize, response: &[u8]) -> Vec
         SoftwareAes,
         TestRandom,
         network,
-        [Peer::new(7, KEY)],
+        [Peer::new(CLIENT_ID, KEY)],
         request_buffers(1),
         frame_queue(4),
     )
@@ -145,7 +145,7 @@ fn serve(air: &Air, network: NetworkId, requests: usize, response: &[u8]) -> Vec
 fn exchange(air: &Air, network: NetworkId, state: &ClientState, request: &[u8]) -> Vec<u8> {
     let credentials = Credentials {
         network,
-        client: 7,
+        client: CLIENT_ID,
         key: KEY,
     };
     let mut client = Client::new(

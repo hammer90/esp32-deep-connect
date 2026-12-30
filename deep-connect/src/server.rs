@@ -1,3 +1,5 @@
+use core::num::NonZeroU8;
+
 use crate::{
     frame::{Context, Direction, Kind, MessageHeader, ReceiveFilter, RequestPart, BROADCAST},
     group::{Group, GroupConfig, OtherServer, MAX_BEACON_LEN, SERVERS},
@@ -15,16 +17,16 @@ use crate::{
 /// (last) response. Drop it to leave the request unanswered.
 #[derive(Debug)]
 pub struct ReplyTo {
-    pub(crate) client: u8,
+    pub(crate) client: NonZeroU8,
     pub(crate) address: MacAddress,
     pub(crate) session: Session,
     pub(crate) counter: u32,
 }
 
 impl ReplyTo {
-    fn new(incoming: &Incoming) -> Self {
+    fn new(client: NonZeroU8, incoming: &Incoming) -> Self {
         Self {
-            client: incoming.header.client,
+            client,
             address: incoming.header.sender,
             session: incoming.header.sequence.session,
             counter: incoming.header.sequence.counter,
@@ -34,7 +36,7 @@ impl ReplyTo {
 
 #[derive(Debug)]
 pub struct Request {
-    pub client: u8,
+    pub client: NonZeroU8,
     pub len: usize,
     pub rssi: i8,
     /// Has to be passed to [`Server::respond`] to answer this request, `None` if the answer is up to
@@ -96,19 +98,15 @@ where
     }
 
     /// Shares the clients with all servers on the same channel using this key, up to
-    /// [`MAX_SERVERS`](crate::MAX_SERVERS). The client id 0 is reserved then.
+    /// [`MAX_SERVERS`](crate::MAX_SERVERS).
     ///
     /// Starts as [`Role::Secondary`]. The servers find out on their own which of them is the
     /// primary one, but only while [`Server::receive`] is called regularly.
     ///
-    /// Fails if `beacon_interval_ms` is not shorter than `primary_timeout_ms` or if one of the peers
-    /// uses the reserved id.
+    /// Fails if `beacon_interval_ms` is not shorter than `primary_timeout_ms`.
     pub fn with_group(mut self, key: Key, config: GroupConfig) -> Result<Self, Error<R::Error>> {
         if !config.is_valid() {
             return Err(Error::InvalidConfig);
-        }
-        if find_peer(self.peers.as_mut(), SERVERS).is_some() {
-            return Err(Error::ReservedClientId);
         }
         let Transport { radio, random, .. } = &mut self.transport;
         let (address, now) = (radio.address(), radio.now_ms());
@@ -202,6 +200,9 @@ where
         incoming: &Incoming,
         request: &mut [u8],
     ) -> Result<Option<Request>, Error<R::Error>> {
+        let Some(client) = NonZeroU8::new(incoming.header.client) else {
+            return Ok(None);
+        };
         let now = self.transport.radio.now_ms();
         let answer_at = self
             .group
@@ -213,15 +214,14 @@ where
                 Kind::Response | Kind::PartialResponse
             ) {
                 let counter = incoming.message.answered_counter();
-                self.pending
-                    .settle(incoming.header.client, counter, answer_at);
+                self.pending.settle(client, counter, answer_at);
             }
             return Ok(None);
         }
-        let Some(part) = self.fresh_request_part(incoming)? else {
+        let Some(part) = self.fresh_request_part(client, incoming)? else {
             return Ok(None);
         };
-        let reply_to = ReplyTo::new(incoming);
+        let reply_to = ReplyTo::new(client, incoming);
         let Some(position) = self.pending.position_of(&reply_to, part) else {
             return Ok(None);
         };
@@ -246,7 +246,9 @@ where
                 if let Some(group) = group.filter(|_| header.client == SERVERS) {
                     return Some(group.context());
                 }
-                let peer = peers.iter().find(|peer| peer.client == header.client)?;
+                let peer = peers
+                    .iter()
+                    .find(|peer| peer.client.get() == header.client)?;
                 let is_sent_by_server = group.is_some_and(|group| group.contains(header.sender));
                 let (direction, client_session) = if is_sent_by_server {
                     (Direction::ToClient, peer.state.session())
@@ -271,13 +273,14 @@ where
     /// Answers everything besides fresh requests on its own
     fn fresh_request_part(
         &mut self,
+        client: NonZeroU8,
         incoming: &Incoming,
     ) -> Result<Option<RequestPart>, Error<R::Error>> {
         let role = self.role();
         let part = incoming.message.kind.request_part();
         // a single answer is sufficient for all parts, as the client sends all of them again
         let is_answered_later = part.is_some_and(|part| !part.is_last);
-        let Some(peer) = find_peer(self.peers.as_mut(), incoming.header.client) else {
+        let Some(peer) = find_peer(self.peers.as_mut(), client) else {
             return Ok(None);
         };
         let freshness = peer
@@ -287,12 +290,12 @@ where
             (Freshness::Proven, _, _) if part.is_some() => return Ok(part),
             (Freshness::Unproven, _, _) if is_answered_later => {}
             (Freshness::Proven, Kind::Hello, Role::Primary) => {
-                self.welcome(incoming, NO_CHALLENGE)?
+                self.welcome(client, incoming, NO_CHALLENGE)?
             }
             (Freshness::Unproven, _, Role::Primary) => {
                 let challenge = peer.state.pending_challenge(&mut self.transport.random);
-                self.share_challenge(incoming.header.client)?;
-                self.welcome(incoming, challenge)?;
+                self.share_challenge(client)?;
+                self.welcome(client, incoming, challenge)?;
             }
             _ => {}
         }
@@ -301,13 +304,14 @@ where
 
     fn welcome(
         &mut self,
+        client: NonZeroU8,
         incoming: &Incoming,
         challenge: Challenge,
     ) -> Result<(), Error<R::Error>> {
         let mut payload = [0; 9];
         payload[0] = self.transport.radio.channel()?;
         payload[1..].copy_from_slice(&challenge);
-        self.transmit(&ReplyTo::new(incoming), Kind::Welcome, &payload)
+        self.transmit(&ReplyTo::new(client, incoming), Kind::Welcome, &payload)
     }
 
     fn transmit(
@@ -322,7 +326,7 @@ where
         let outgoing = Outgoing {
             receiver: reply_to.address,
             network: self.network,
-            client: reply_to.client,
+            client: reply_to.client.get(),
             message: MessageHeader::answer_to(kind, reply_to.counter),
             payload,
         };
@@ -349,7 +353,7 @@ where
     }
 
     /// The other servers need the challenge before it is answered by the client
-    fn share_challenge(&mut self, client: u8) -> Result<(), Error<R::Error>> {
+    fn share_challenge(&mut self, client: NonZeroU8) -> Result<(), Error<R::Error>> {
         let now = self.transport.radio.now_ms();
         let Some(group) = self.group.as_ref().filter(|group| group.has_company(now)) else {
             return Ok(());
@@ -383,13 +387,14 @@ where
         let now = self.transport.radio.now_ms();
         let (beacon, random) = self.transport.payload_and_random(incoming);
         for (client, state) in group.accept(&incoming.header, beacon, random, now) {
-            if let Some(peer) = find_peer(self.peers.as_mut(), client) {
+            let client = NonZeroU8::new(client);
+            if let Some(peer) = client.and_then(|client| find_peer(self.peers.as_mut(), client)) {
                 peer.state.merge(state);
             }
         }
     }
 }
 
-fn find_peer(peers: &mut [Peer], client: u8) -> Option<&mut Peer> {
+fn find_peer(peers: &mut [Peer], client: NonZeroU8) -> Option<&mut Peer> {
     peers.iter_mut().find(|peer| peer.client == client)
 }

@@ -242,7 +242,7 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
         let outgoing = Outgoing {
             receiver,
             network: self.credentials.network,
-            client: self.credentials.client,
+            client: self.credentials.client.get(),
             message: MessageHeader {
                 kind,
                 reference: self.challenge,

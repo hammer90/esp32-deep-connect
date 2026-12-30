@@ -2,7 +2,9 @@
 //! server. Neither of them ever waits for the other one.
 
 use core::{
-    iter, ptr,
+    iter,
+    num::NonZeroU8,
+    ptr,
     sync::atomic::{AtomicBool, AtomicI8, AtomicPtr, AtomicU32, AtomicU8, AtomicUsize, Ordering},
 };
 
@@ -162,22 +164,20 @@ impl FrameQueue {
     }
 
     fn filter(&self) -> Option<ReceiveFilter> {
-        let [e, client, is_client_known, state] =
-            self.filter[1].load(Ordering::Acquire).to_ne_bytes();
+        let [e, client, _, state] = self.filter[1].load(Ordering::Acquire).to_ne_bytes();
         let [a, b, c, d] = self.filter[0].load(Ordering::Relaxed).to_ne_bytes();
         (state == IS_ACTIVE).then_some(ReceiveFilter {
             network: NetworkId::new([a, b, c, d, e]),
-            client: (is_client_known != 0).then_some(client),
+            client: NonZeroU8::new(client),
         })
     }
 
     fn activate(&self, filter: &ReceiveFilter) {
         let [a, b, c, d, e] = *filter.network.as_bytes();
-        let is_client_known = filter.client.is_some().into();
-        let client = filter.client.unwrap_or_default();
+        let client = filter.client.map_or(0, NonZeroU8::get);
         self.filter[0].store(u32::from_ne_bytes([a, b, c, d]), Ordering::Relaxed);
         self.filter[1].store(
-            u32::from_ne_bytes([e, client, is_client_known, IS_ACTIVE]),
+            u32::from_ne_bytes([e, client, 0, IS_ACTIVE]),
             Ordering::Release,
         );
     }
@@ -307,7 +307,7 @@ mod test {
         open_for(queue, None)
     }
 
-    fn open_for(queue: &'static FrameQueue, client: Option<u8>) -> Inbox {
+    fn open_for(queue: &'static FrameQueue, client: Option<NonZeroU8>) -> Inbox {
         let filter = ReceiveFilter {
             network: NETWORK,
             client,
@@ -406,7 +406,7 @@ mod test {
     #[test]
     fn frames_of_others_are_unknown() {
         let queue = queue();
-        let mut inbox = open_for(queue, Some(7));
+        let mut inbox = open_for(queue, NonZeroU8::new(7));
         let foreign_network = NetworkId::new([2, 1, 2, 3, 5]);
 
         assert_eq!(

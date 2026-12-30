@@ -1,4 +1,4 @@
-use core::fmt;
+use core::{fmt, num::NonZeroU8};
 
 /// Static AES-256 key of one client
 #[derive(PartialEq, Eq, Clone)]
@@ -102,8 +102,9 @@ const fn fnv1a(mut hash: u64, data: &[u8]) -> u64 {
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Credentials {
     pub network: NetworkId,
-    /// Unique per network, tells the server which key belongs to a frame
-    pub client: u8,
+    /// Unique per network, tells the server which key belongs to a frame. 0 is reserved for the
+    /// frames between several servers.
+    pub client: NonZeroU8,
     pub key: Key,
 }
 

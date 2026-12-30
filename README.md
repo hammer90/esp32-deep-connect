@@ -16,7 +16,7 @@ The client is not made for several threads. `ClientState` contains the counter w
 
 ## Usage
 
-Both sides need the same `NetworkId`, and each client has an id and a key of its own, which are distributed once.
+Both sides need the same `NetworkId`, and each client has an id (`NonZeroU8`) and a key of its own, which are distributed once.
 
 ```rust
 // client, wifi started in station mode but not connected
@@ -287,7 +287,7 @@ let is_primary = server.role() == Role::Primary;
 ```
 
 All of them receive each request, no matter to which address it was sent, but only the primary one answers. They depend on the repetitions of a request to receive it reliably, so do not use `EspRadio::with_acknowledgements` in a group. The clients are not aware of the other servers: they accept the response of each server knowing their key and send the next request to the one which answered.
-The client id 0 is reserved for the frames between the servers, `with_group` returns an error if one of the peers uses it.
+The client id 0 is reserved for the frames between the servers, so the id of a client is a `NonZeroU8`.
 
 ### Timing
 

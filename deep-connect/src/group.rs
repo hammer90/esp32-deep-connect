@@ -299,7 +299,7 @@ impl Group {
         beacon[len..len + announcement.len()].copy_from_slice(announcement);
         len += announcement.len();
         for peer in peers {
-            beacon[len] = peer.client;
+            beacon[len] = peer.client.get();
             beacon[len + 1..len + PEER_LEN].copy_from_slice(&peer.state.to_bytes());
             len += PEER_LEN;
         }
@@ -412,6 +412,8 @@ fn role_of(seniority: u8) -> Role {
 /// Written out, as the servers of a group are not updated at the same moment
 #[cfg(test)]
 mod beacon_format {
+    use core::num::NonZeroU8;
+
     use super::*;
     use crate::{frame::BROADCAST, sequence::CountingRandom, NetworkId};
 
@@ -501,7 +503,7 @@ mod beacon_format {
         );
 
         assert!(group.announce(&[0xb1, 0xb2]));
-        let mut peer = Peer::new(5, KEY);
+        let mut peer = Peer::new(NonZeroU8::new(5).unwrap(), KEY);
         peer.state = client_state;
         #[rustfmt::skip]
         let expected = [

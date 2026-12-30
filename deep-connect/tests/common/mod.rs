@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use std::{
+    num::NonZeroU8,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -17,6 +18,7 @@ use deep_connect::{
 
 pub const NETWORK: NetworkId = NetworkId::from_name("test");
 pub const KEY: Key = Key::new([1; 32]);
+pub const CLIENT_ID: NonZeroU8 = NonZeroU8::new(7).unwrap();
 pub const CLIENT: MacAddress = [2, 0, 0, 0, 0, 1];
 pub const TIMEOUT_MS: u32 = 300;
 pub const DWELL_MS: u32 = 30;
@@ -109,11 +111,11 @@ impl Drop for EchoServer {
 }
 
 pub fn wake_up<'s>(air: &Air, state: &'s ClientState) -> TestClient<'s> {
-    wake_up_as(7, CLIENT, air, state)
+    wake_up_as(CLIENT_ID, CLIENT, air, state)
 }
 
 pub fn wake_up_as<'s>(
-    client: u8,
+    client: NonZeroU8,
     address: MacAddress,
     air: &Air,
     state: &'s ClientState,

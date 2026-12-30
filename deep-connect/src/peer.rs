@@ -1,3 +1,5 @@
+use core::num::NonZeroU8;
+
 use crate::{
     frame::array,
     sequence::{random_token, Challenge, Sequence, Session, NO_CHALLENGE},
@@ -7,13 +9,13 @@ use crate::{
 /// A client known to a [`Server`](crate::Server)
 #[derive(Debug)]
 pub struct Peer {
-    pub(crate) client: u8,
+    pub(crate) client: NonZeroU8,
     pub(crate) key: Key,
     pub(crate) state: PeerState,
 }
 
 impl Peer {
-    pub const fn new(client: u8, key: Key) -> Self {
+    pub const fn new(client: NonZeroU8, key: Key) -> Self {
         Self {
             client,
             key,
