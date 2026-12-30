@@ -469,6 +469,38 @@ fn recorded_frames_do_not_convince_a_restarted_server() {
     assert!(restarted.stop().is_empty());
 }
 
+#[test]
+fn recorded_request_is_refused_after_separated_servers_met() {
+    const OTHER_CHANNEL: u8 = 11;
+
+    let air = Air::accelerated(SPEED);
+    let experienced = start(&air, 1);
+    let other = EchoServer::spawn(server_on(&air, 2, OTHER_CHANNEL));
+    wait_until("no separated primary servers", || {
+        experienced.is_primary() && other.is_primary()
+    });
+    connect(&air, &ClientState::uninited());
+    let state = ClientState::uninited();
+    connect(&air, &state);
+    air.move_station(address(1), 13);
+    let mut client = wake_up(&air, &state);
+    assert_eq!(client.scan(SCAN_DWELL_MS), Ok(Some(OTHER_CHANNEL)));
+    assert_eq!(exchange(&mut client, b"last"), Some(b"tsal".to_vec()));
+    let recorded = sent_by(&air.log(), CLIENT).pop().unwrap();
+    let requests = [&experienced, &other].map(EchoServer::requests);
+
+    air.move_station(address(1), OTHER_CHANNEL);
+    wait_until("both servers are still primary", || {
+        experienced.is_primary() != other.is_primary()
+    });
+    wait_simulated(5);
+    air.inject(OTHER_CHANNEL, &recorded.data);
+    wait_simulated(2);
+
+    assert_eq!([&experienced, &other].map(EchoServer::requests), requests);
+    assert_eq!(exchange(&mut client, b"next"), Some(b"txen".to_vec()));
+}
+
 fn receive_until(server: &mut TestServer, mut condition: impl FnMut(&TestServer) -> bool) {
     let start = Instant::now();
     while !condition(server) {

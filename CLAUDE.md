@@ -56,7 +56,7 @@ The README describes the frame format, the exchange, the security properties and
 
 - A nonce consists of direction, session and counter and must never be used twice with the same key. Each frame has to use the next `Sequence`, and `Client` stores it in `ClientState` before sending. This is not atomic: `Client` is not `Send`, and clients in different threads must not share a `ClientState`. A derived network gets its own by `ClientState::derived`.
 - `ClientState` lives in the RTC memory and `FrameQueue` in a `static`. Both consist of atomics with a `const` constructor.
-- `PeerState::merge` must not depend on the order, otherwise the servers of a group end up with different states.
+- `PeerState::merge` must not depend on the order, otherwise the servers of a group end up with different states. It never lowers the counter of a session, but forgets it if the other server knows another session with a higher generation. So the result for three or more servers which were separated can still depend on the order.
 - `unsafe` is denied in `deep-connect`, the only exception is `load_registered` in `queue.rs`.
 - `FrameBuffer` accesses its data by index on purpose, iterators are much slower on Xtensa with `opt-level = "z"`.
 - `esp32-deep-connect/src/radio.rs` uses functions of ESP-IDF which are not declared in any header. They are only needed by the optional `with_...` methods of `EspRadio` and tested with v5.5.5.

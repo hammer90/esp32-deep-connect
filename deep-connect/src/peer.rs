@@ -33,7 +33,8 @@ pub(crate) enum Freshness {
 /// What a server knows about the session of a client, exchanged between the servers of a group
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) struct PeerState {
-    /// Counts the sessions, so an outdated state is recognized
+    /// Counts the sessions, so an outdated state is recognized. Servers which were separated count
+    /// differently, even for the same session.
     generation: u32,
     last: Sequence,
     challenge: Challenge,
@@ -76,18 +77,17 @@ impl PeerState {
         self.challenge
     }
 
-    /// The result does not depend on the order, so all servers end up with the same state
+    /// The result does not depend on the order, so two servers end up with the same state
     pub fn merge(&mut self, other: Self) {
-        use core::cmp::Ordering::*;
-
-        let age = |state: &Self| (state.generation, state.last.session);
-        match age(&other).cmp(&age(self)) {
-            Greater => *self = other,
-            Equal => {
-                self.last.counter = self.last.counter.max(other.last.counter);
-                self.challenge = self.challenge.max(other.challenge);
-            }
-            Less => {}
+        let is_same_session = self.session() == other.session();
+        let highest_counter = self.last.counter.max(other.last.counter);
+        // the challenge of an older generation might be answered already, so it is never kept
+        let age = |state: &Self| (state.generation, state.session(), state.challenge);
+        if age(&other) > age(self) {
+            *self = other;
+        }
+        if is_same_session {
+            self.last.counter = highest_counter;
         }
     }
 
@@ -149,11 +149,26 @@ mod test {
             (state(1, 9, 9, 9), state(2, 1, 1, 0), state(2, 1, 1, 0)),
             (state(1, 5, 7, 0), state(1, 5, 6, 3), state(1, 5, 7, 3)),
             (state(1, 5, 7, 0), state(1, 6, 1, 0), state(1, 6, 1, 0)),
+            (state(1, 5, 7, 0), state(2, 5, 6, 0), state(2, 5, 7, 0)),
+            (state(1, 5, 7, 9), state(2, 5, 6, 0), state(2, 5, 7, 0)),
+            (state(1, 5, 6, 9), state(2, 5, 7, 3), state(2, 5, 7, 3)),
             (PeerState::uninited(), state(1, 6, 1, 0), state(1, 6, 1, 0)),
         ] {
             assert_eq!(merged(left, right), expected);
             assert_eq!(merged(right, left), expected);
         }
+    }
+
+    #[test]
+    fn known_request_is_a_replay_after_a_merge_with_more_sessions() {
+        let known = Sequence {
+            session: [5; 8],
+            counter: 7,
+        };
+
+        let mut merged = merged(state(1, 5, 7, 0), state(2, 5, 6, 0));
+
+        assert_eq!(merged.check(known, NO_CHALLENGE), Freshness::Replayed);
     }
 
     #[test]
