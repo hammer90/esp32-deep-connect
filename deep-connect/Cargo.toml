@@ -3,6 +3,7 @@ name = "deep-connect"
 version = "0.1.0"
 authors = ["hammer90"]
 edition = "2021"
+rust-version = "1.88"
 categories = ["embedded", "no-std", "network-programming"]
 keywords = ["wifi", "80211", "deep-sleep", "aes", "ccm"]
 description = "Encrypted request/response messages over raw wifi frames without association"

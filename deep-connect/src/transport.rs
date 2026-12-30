@@ -1,4 +1,4 @@
-use core::{fmt, ops::Range};
+use core::{fmt, num::NonZeroU8, ops::Range};
 
 use crate::{
     frame::{Context, Direction, Header, MessageHeader, ReceiveFilter, MAX_PAYLOAD_LEN},
@@ -17,12 +17,21 @@ pub enum Error<E> {
     PayloadTooLong,
     /// The buffer of the caller is too short for a response, which is lost
     ResponseTooLong,
+    /// The buffer of the caller is too short for a request, which is lost
+    RequestTooLong {
+        client: NonZeroU8,
+        len: usize,
+    },
     /// A request consists of at least one part, which might be empty
     NoRequestPart,
     /// See [`Server::with_group`](crate::Server::with_group)
     InvalidConfig,
     /// A server needs at least one [`RequestBuffer`](crate::RequestBuffer)
     NoRequestBuffer,
+    /// Several [`Peer`](crate::Peer)s of a server have this id, only one of them could be reached
+    DuplicateClientId(NonZeroU8),
+    /// The [`ReplyTo`](crate::ReplyTo) was returned by a server with other clients
+    UnknownClient,
     /// The [`FrameQueue`] belongs to another client or server
     FrameQueueInUse,
 }
@@ -40,9 +49,18 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::UnknownChannel => f.write_str("the channel of the server is unknown"),
             Self::PayloadTooLong => f.write_str("payload too long"),
             Self::ResponseTooLong => f.write_str("the buffer is too short for the response"),
+            Self::RequestTooLong { client, len } => write!(
+                f,
+                "the buffer is too short for the request of client {} with {} bytes",
+                client, len
+            ),
             Self::NoRequestPart => f.write_str("a request needs at least one part"),
             Self::InvalidConfig => f.write_str("invalid timing of the group"),
             Self::NoRequestBuffer => f.write_str("at least one request buffer is needed"),
+            Self::DuplicateClientId(client) => {
+                write!(f, "the client id {} is used more than once", client)
+            }
+            Self::UnknownClient => f.write_str("the client does not belong to this server"),
             Self::FrameQueueInUse => {
                 f.write_str("the frame queue is already used by another client or server")
             }

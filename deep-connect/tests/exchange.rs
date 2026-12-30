@@ -62,6 +62,13 @@ fn connected_state(air: &Air) -> ClientState {
     state
 }
 
+fn connected_state_of_stopped_server(air: &Air) -> ClientState {
+    let server = EchoServer::start(air);
+    let state = connected_state(air);
+    server.stop();
+    state
+}
+
 fn inject_all(air: &Air, frames: &[AirFrame]) {
     inject_all_on(air, SERVER_CHANNEL, frames);
 }
@@ -150,6 +157,47 @@ fn server_without_request_buffer_is_refused() {
     );
 
     assert_eq!(server.err(), Some(Error::NoRequestBuffer));
+}
+
+#[test]
+fn clients_with_the_same_id_are_refused() {
+    let server = Server::new(
+        Air::default().radio(SERVER, SERVER_CHANNEL),
+        SoftwareAes,
+        TestRandom,
+        NETWORK,
+        [CLIENT_ID, OTHER_CLIENT_ID, CLIENT_ID].map(|client| Peer::new(client, KEY)),
+        request_buffers(1),
+        frame_queue(FRAME_BUFFERS),
+    );
+
+    assert_eq!(server.err(), Some(Error::DuplicateClientId(CLIENT_ID)));
+}
+
+#[test]
+fn response_to_the_client_of_another_server_is_an_error() {
+    let air = Air::default();
+    let state = connected_state_of_stopped_server(&air);
+    let mut server = server(&air, KEY);
+    let mut other_server = Server::new(
+        air.radio(SERVER, SERVER_CHANNEL),
+        SoftwareAes,
+        TestRandom,
+        NETWORK.derived(1),
+        [Peer::new(OTHER_CLIENT_ID, KEY)],
+        request_buffers(1),
+        frame_queue(FRAME_BUFFERS),
+    )
+    .unwrap();
+
+    let request = thread::scope(|scope| {
+        let request = scope.spawn(|| server.receive(&mut [0; 3], 10_000).unwrap().unwrap());
+        assert_eq!(exchange(&mut wake_up(&air, &state), b"abc"), None);
+        request.join().unwrap()
+    });
+
+    let result = other_server.respond(request.reply_to.unwrap(), b"cba");
+    assert_eq!(result, Err(Error::UnknownClient));
 }
 
 #[test]
@@ -579,6 +627,32 @@ fn response_exceeding_the_buffer_is_an_error() {
 
     assert_eq!(result, Err(Error::ResponseTooLong));
     assert_eq!(exchange(&mut client, b"def"), Some(b"fed".to_vec()));
+}
+
+#[test]
+fn request_exceeding_the_buffer_of_the_server_is_an_error() {
+    let air = Air::default();
+    let state = connected_state_of_stopped_server(&air);
+    let mut server = server(&air, KEY);
+
+    let received = thread::scope(|scope| {
+        let received = scope.spawn(|| {
+            [(); 2].map(|()| {
+                let received = server.receive(&mut [0; 4], 10_000);
+                received.map(|request| request.unwrap().len)
+            })
+        });
+        let mut client = wake_up(&air, &state);
+        assert_eq!(exchange_parts(&mut client, &[b"abc", b"de"]), None);
+        assert_eq!(exchange(&mut client, b"fghi"), None);
+        received.join().unwrap()
+    });
+
+    let too_long = Error::RequestTooLong {
+        client: CLIENT_ID,
+        len: 5,
+    };
+    assert_eq!(received, [Err(too_long), Ok(4)]);
 }
 
 #[test]

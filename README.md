@@ -271,6 +271,7 @@ A client does not listen for beacons instead of sending a `Hello`, because it wo
 - The nonce consists of direction, session and counter. The session is chosen randomly after each loss of `ClientState` (or restart of the server), so a nonce is never used twice. `ClientState` must not be restored from an outdated copy or [shared between threads](#one-thread-per-clientstate).
 - Requests: the server accepts only increasing counters within the known session. An unknown session has to be proven by a [challenge](#challenge) which can be used once, so a restart of either side costs one more round trip.
 - Responses: bound to session and counter of the request and accepted once by the `Client` instance which sent it. A `PartialResponse` can be replayed as long as the last response to the same request is missing.
+- Delayed requests: somebody who jams a request and records it at the same time can deliver it later, as long as the server did not accept a newer one of this client. So the server can't tell how old a request is, the application has to include a timestamp if that matters.
 - Not covered: there is no forward secrecy, whoever knows a key can also decrypt recorded messages. Client id, length and time of the messages are visible, and jamming is always possible.
 
 ## Multiple servers

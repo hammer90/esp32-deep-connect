@@ -4,7 +4,7 @@ use crate::{
     frame::{Context, Direction, Kind, MessageHeader, ReceiveFilter, RequestPart, BROADCAST},
     group::{Group, GroupConfig, OtherServer, MAX_BEACON_LEN, SERVERS},
     peer::Freshness,
-    pending::{PendingRequests, RequestBuffer},
+    pending::{PendingRequests, RequestBuffer, RequestTooLong},
     sequence::{Challenge, Sequence, Session, NO_CHALLENGE},
     transport::{Deadline, Incoming, Outgoing, Transport},
     BlockCipher, Error, FrameQueue, Key, MacAddress, NetworkId, Peer, Radio, Random, Role,
@@ -73,16 +73,20 @@ where
     /// `frames` keeps everything received between two calls of [`Server::receive`], so it needs a
     /// buffer for each frame which might arrive while the application is busy with a request.
     ///
-    /// Fails without any buffer or if `frames` is already used by another client or server.
+    /// Fails without any buffer, if several `peers` have the same id or if `frames` is already used
+    /// by another client or server.
     pub fn new(
         radio: R,
         cipher: C,
         random: G,
         network: NetworkId,
-        peers: P,
+        mut peers: P,
         buffers: Q,
         frames: &'static FrameQueue,
     ) -> Result<Self, Error<R::Error>> {
+        if let Some(client) = find_duplicate_id(peers.as_mut()) {
+            return Err(Error::DuplicateClientId(client));
+        }
         let filter = ReceiveFilter {
             network,
             client: None,
@@ -141,8 +145,9 @@ where
     }
 
     /// Waits for the next request and copies it to `request`. Scans and unproven requests are
-    /// answered on the way. A request not fitting into `request` is dropped, the length of one sent
-    /// in parts is only limited by the number of buffers.
+    /// answered on the way. The length of a request sent in parts is only limited by the number of
+    /// buffers. One not fitting into `request` is lost and reported as [`Error::RequestTooLong`], the
+    /// next call continues with the following ones.
     ///
     /// A secondary server returns a request as soon as it is answered by another one. This might
     /// exceed the timeout by the time the primary server has for its answer.
@@ -155,7 +160,7 @@ where
         loop {
             self.attend_group()?;
             if let Some(settled) = self.pending.take_settled(request) {
-                return Ok(Some(settled));
+                return into_received(settled);
             }
             let next_result_at = self.pending.next_answer_at().unwrap_or(deadline);
             let next_beacon_at = self.group.as_ref().map(Group::next_beacon_at);
@@ -163,13 +168,13 @@ where
                 next_beacon_at.map_or(next_result_at, |beacon| beacon.min(next_result_at));
             if let Some(incoming) = self.next_frame(wait_until)? {
                 if let Some(oldest) = self.handle(&incoming, request)? {
-                    return Ok(Some(oldest));
+                    return into_received(oldest);
                 }
                 continue;
             }
             let now = self.transport.radio.now_ms();
             if let Some(unanswered) = self.pending.take_unanswered(now, request) {
-                return Ok(Some(unanswered));
+                return into_received(unanswered);
             }
             if now >= deadline && self.pending.is_empty() {
                 return Ok(None);
@@ -190,6 +195,8 @@ where
 
     /// Answers the request `reply_to` was returned with, there is no other way to reach a client.
     /// Nothing tells whether the response arrived, the client has to repeat its request if not.
+    ///
+    /// Fails if `reply_to` was returned by a server with other clients.
     pub fn respond(&mut self, reply_to: ReplyTo, response: &[u8]) -> Result<(), Error<R::Error>> {
         self.transmit(&reply_to, Kind::Response, response)
     }
@@ -199,7 +206,7 @@ where
         &mut self,
         incoming: &Incoming,
         request: &mut [u8],
-    ) -> Result<Option<Request>, Error<R::Error>> {
+    ) -> Result<Option<Result<Request, RequestTooLong>>, Error<R::Error>> {
         let Some(client) = NonZeroU8::new(incoming.header.client) else {
             return Ok(None);
         };
@@ -321,7 +328,7 @@ where
         payload: &[u8],
     ) -> Result<(), Error<R::Error>> {
         let Some(peer) = find_peer(self.peers.as_mut(), reply_to.client) else {
-            return Ok(());
+            return Err(Error::UnknownClient);
         };
         let outgoing = Outgoing {
             receiver: reply_to.address,
@@ -395,6 +402,18 @@ where
     }
 }
 
+fn into_received<E>(taken: Result<Request, RequestTooLong>) -> Result<Option<Request>, Error<E>> {
+    taken
+        .map(Some)
+        .map_err(|RequestTooLong { client, len }| Error::RequestTooLong { client, len })
+}
+
 fn find_peer(peers: &mut [Peer], client: NonZeroU8) -> Option<&mut Peer> {
     peers.iter_mut().find(|peer| peer.client == client)
+}
+
+fn find_duplicate_id(peers: &[Peer]) -> Option<NonZeroU8> {
+    let mut ids = peers.iter().map(|peer| peer.client).enumerate();
+    ids.find(|(index, id)| peers[..*index].iter().any(|peer| peer.client == *id))
+        .map(|(_, id)| id)
 }

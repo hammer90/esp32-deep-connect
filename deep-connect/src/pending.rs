@@ -39,6 +39,13 @@ impl Default for RequestBuffer {
     }
 }
 
+/// The buffer of the caller is too short, the request is dropped
+#[derive(Debug)]
+pub(crate) struct RequestTooLong {
+    pub client: NonZeroU8,
+    pub len: usize,
+}
+
 /// Where the payload of a frame belongs to
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) struct Position {
@@ -181,7 +188,7 @@ impl<Q: AsMut<[RequestBuffer]>> PendingRequests<Q> {
         now: u64,
         position: Position,
         target: &mut [u8],
-    ) -> Option<Request> {
+    ) -> Option<Result<Request, RequestTooLong>> {
         if self.has_free_buffer() {
             return None;
         }
@@ -206,12 +213,16 @@ impl<Q: AsMut<[RequestBuffer]>> PendingRequests<Q> {
         buffers.any(|buffer| buffer.pending.is_none())
     }
 
-    pub fn take_settled(&mut self, target: &mut [u8]) -> Option<Request> {
+    pub fn take_settled(&mut self, target: &mut [u8]) -> Option<Result<Request, RequestTooLong>> {
         self.take_first(|request| request.is_left_to_others, target)
     }
 
     /// The response of another server might be among the received frames, so handle them before
-    pub fn take_unanswered(&mut self, now: u64, target: &mut [u8]) -> Option<Request> {
+    pub fn take_unanswered(
+        &mut self,
+        now: u64,
+        target: &mut [u8],
+    ) -> Option<Result<Request, RequestTooLong>> {
         self.take_first(|request| request.answer_at <= now, target)
     }
 
@@ -233,34 +244,34 @@ impl<Q: AsMut<[RequestBuffer]>> PendingRequests<Q> {
         }
     }
 
-    /// Drops the ones not fitting into `target`
     fn take_first(
         &mut self,
         matches: impl Fn(&PendingPart) -> bool,
         target: &mut [u8],
-    ) -> Option<Request> {
-        loop {
-            let last = self
-                .requests()
-                .filter(|last| matches(last))
-                .min_by_key(|last| last.position.request)?;
-            let request = last.position.request;
-            let len = last.position.offset + last.len;
-            let target = target.get_mut(..len);
-            let is_fitting = target.is_some();
-            if let Some(target) = target {
-                self.copy_parts(request, target);
-            }
-            let last = self.take_parts(request)?;
-            if is_fitting {
-                return Some(Request {
-                    client: last.reply_to.client,
-                    len,
-                    rssi: last.rssi,
-                    reply_to: (!last.is_left_to_others).then_some(last.reply_to),
-                });
-            }
+    ) -> Option<Result<Request, RequestTooLong>> {
+        let last = self
+            .requests()
+            .filter(|last| matches(last))
+            .min_by_key(|last| last.position.request)?;
+        let request = last.position.request;
+        let len = last.position.offset + last.len;
+        let target = target.get_mut(..len);
+        let is_fitting = target.is_some();
+        if let Some(target) = target {
+            self.copy_parts(request, target);
         }
+        let last = self.take_parts(request)?;
+        let client = last.reply_to.client;
+        Some(if is_fitting {
+            Ok(Request {
+                client,
+                len,
+                rssi: last.rssi,
+                reply_to: (!last.is_left_to_others).then_some(last.reply_to),
+            })
+        } else {
+            Err(RequestTooLong { client, len })
+        })
     }
 
     /// Frees the buffers of all parts and returns the last one
@@ -348,9 +359,11 @@ mod test {
         made_room
     }
 
-    fn joined(take: impl FnOnce(&mut [u8]) -> Option<Request>) -> Option<Vec<u8>> {
+    fn joined(
+        take: impl FnOnce(&mut [u8]) -> Option<Result<Request, RequestTooLong>>,
+    ) -> Option<Vec<u8>> {
         let mut payload = [0; BUFFERS];
-        take(&mut payload).map(|request| payload[..request.len].to_vec())
+        take(&mut payload).map(|request| payload[..request.unwrap().len].to_vec())
     }
 
     fn joined_unanswered(pending: &mut Pending) -> Option<Vec<u8>> {
@@ -372,9 +385,10 @@ mod test {
     /// Client, counter and whether the request has to be answered
     type Summary = Option<(u8, u8, bool)>;
 
-    fn summary(take: impl FnOnce(&mut [u8]) -> Option<Request>) -> Summary {
+    fn summary(take: impl FnOnce(&mut [u8]) -> Option<Result<Request, RequestTooLong>>) -> Summary {
         let mut payload = [0; 1];
         take(&mut payload)
+            .map(Result::unwrap)
             .map(|request| (request.client.get(), payload[0], request.reply_to.is_some()))
     }
 
@@ -476,11 +490,27 @@ mod test {
 
     #[test]
     fn request_not_fitting_into_the_target_is_dropped() {
-        let mut pending = pending(&[(1, 5, 300)]);
+        let mut pending = pending(&[(1, 5, 300), (2, 6, 300)]);
 
-        assert!(pending.take_unanswered(300, &mut []).is_none());
+        let dropped = pending.take_unanswered(300, &mut []).unwrap().unwrap_err();
 
+        assert_eq!((dropped.client, dropped.len), (client(1), 1));
+        assert_eq!(unanswered(&mut pending, 300), Some((2, 6, true)));
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn dropped_request_makes_room() {
+        let mut pending = pending(&[(1, 0, 300), (1, 1, 300), (1, 2, 300), (1, 3, 300)]);
+        let position = Position {
+            request: u64::MAX,
+            offset: 0,
+            is_last: true,
+        };
+
+        assert!(pending.make_room(300, position, &mut []).unwrap().is_err());
+
+        assert!(pending.has_free_buffer());
     }
 
     #[test]
