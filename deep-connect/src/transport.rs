@@ -15,8 +15,14 @@ pub enum Error<E> {
     /// Longer than [`MAX_PAYLOAD_LEN`], or [`MAX_ANNOUNCEMENT_LEN`](crate::MAX_ANNOUNCEMENT_LEN)
     /// for an announcement
     PayloadTooLong,
+    /// The buffer of the caller is too short for a response, which is lost
+    ResponseTooLong,
+    /// A request consists of at least one part, which might be empty
+    NoRequestPart,
     /// See [`Server::with_group`](crate::Server::with_group)
     InvalidConfig,
+    /// The client id 0 can't be used in a group, see [`Server::with_group`](crate::Server::with_group)
+    ReservedClientId,
     /// A server needs at least one [`RequestBuffer`](crate::RequestBuffer)
     NoRequestBuffer,
     /// The [`FrameQueue`] belongs to another client or server
@@ -35,6 +41,9 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Radio(error) => write!(f, "radio: {}", error),
             Self::UnknownChannel => f.write_str("the channel of the server is unknown"),
             Self::PayloadTooLong => f.write_str("payload too long"),
+            Self::ResponseTooLong => f.write_str("the buffer is too short for the response"),
+            Self::NoRequestPart => f.write_str("a request needs at least one part"),
+            Self::ReservedClientId => f.write_str("the client id 0 is reserved in a group"),
             Self::InvalidConfig => f.write_str("invalid timing of the group"),
             Self::NoRequestBuffer => f.write_str("at least one request buffer is needed"),
             Self::FrameQueueInUse => {

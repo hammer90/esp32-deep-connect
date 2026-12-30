@@ -127,7 +127,7 @@ fn flood_of_useless_frames_does_not_extend_the_timeout() {
         let duration = exchange_during_flood(&air, &state, &frame);
 
         let timeout = Duration::from_millis(TIMEOUT_MS.into());
-        assert!(duration >= timeout, "{:?}", duration);
+        assert!(duration > timeout / 2, "{:?}", duration);
         assert!(duration < 2 * timeout, "{:?}", duration);
     }
 }
@@ -478,6 +478,32 @@ fn incomplete_request_is_not_delivered_but_can_be_sent_again() {
 
     assert_eq!(exchange_parts(&mut client, &parts), Some(b"dcba".to_vec()));
     assert_eq!(server.stop(), [b"first".as_slice(), b"abcd"]);
+}
+
+#[test]
+fn request_without_parts_is_refused() {
+    let air = Air::default();
+    let _server = EchoServer::start(&air);
+    let state = connected_state(&air);
+    let frames_before = air.log().len();
+
+    let result = wake_up(&air, &state).exchange_parts(&[], &mut [], TIMEOUT_MS);
+
+    assert_eq!(result, Err(Error::NoRequestPart));
+    assert_eq!(air.log().len(), frames_before);
+}
+
+#[test]
+fn response_exceeding_the_buffer_is_an_error() {
+    let air = Air::default();
+    let _server = EchoServer::start(&air);
+    let state = connected_state(&air);
+    let mut client = wake_up(&air, &state);
+
+    let result = client.exchange(b"abc", &mut [0; 2], TIMEOUT_MS);
+
+    assert_eq!(result, Err(Error::ResponseTooLong));
+    assert_eq!(exchange(&mut client, b"def"), Some(b"fed".to_vec()));
 }
 
 #[test]

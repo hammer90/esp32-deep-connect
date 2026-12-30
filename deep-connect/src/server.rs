@@ -101,10 +101,14 @@ where
     /// Starts as [`Role::Secondary`]. The servers find out on their own which of them is the
     /// primary one, but only while [`Server::receive`] is called regularly.
     ///
-    /// Fails if `beacon_interval_ms` is not shorter than `primary_timeout_ms`.
+    /// Fails if `beacon_interval_ms` is not shorter than `primary_timeout_ms` or if one of the peers
+    /// uses the reserved id.
     pub fn with_group(mut self, key: Key, config: GroupConfig) -> Result<Self, Error<R::Error>> {
         if !config.is_valid() {
             return Err(Error::InvalidConfig);
+        }
+        if find_peer(self.peers.as_mut(), SERVERS).is_some() {
+            return Err(Error::ReservedClientId);
         }
         let Transport { radio, random, .. } = &mut self.transport;
         let (address, now) = (radio.address(), radio.now_ms());

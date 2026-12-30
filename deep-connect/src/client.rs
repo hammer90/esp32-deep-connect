@@ -89,7 +89,8 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
     /// started before, so sending the request or decrypting a single frame.
     ///
     /// The late response to an earlier request without one is returned as well, which allows to
-    /// simply try again. A response not fitting into `response` is dropped.
+    /// simply try again. One not fitting into `response` is lost and reported as
+    /// [`Error::ResponseTooLong`], as another try would not help.
     ///
     /// Use [`Client::next_response`] after a [partial](Response::is_partial) one.
     pub fn exchange(
@@ -164,6 +165,9 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
     }
 
     fn send_parts(&mut self, parts: &[&[u8]]) -> Result<(), Error<R::Error>> {
+        if parts.is_empty() {
+            return Err(Error::NoRequestPart);
+        }
         if parts.iter().any(|part| part.len() > MAX_PAYLOAD_LEN) {
             return Err(Error::PayloadTooLong);
         }
@@ -184,7 +188,7 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
         &mut self,
         response: &mut [u8],
         deadline: u64,
-    ) -> Result<Option<Answer>, R::Error> {
+    ) -> Result<Option<Answer>, Error<R::Error>> {
         while let Some(incoming) = self.next_answer(deadline)? {
             match incoming.message.kind {
                 Kind::Welcome => {
@@ -205,9 +209,9 @@ impl<'s, R: Radio, C: BlockCipher, G: Random> Client<'s, R, C, G> {
                         self.state.set_server(channel, incoming.header.sender);
                     }
                     let payload = self.transport.payload(&incoming);
-                    let Some(target) = response.get_mut(..payload.len()) else {
-                        continue;
-                    };
+                    let target = response
+                        .get_mut(..payload.len())
+                        .ok_or(Error::ResponseTooLong)?;
                     target.copy_from_slice(payload);
                     return Ok(Some(Answer::Response(Response {
                         len: payload.len(),

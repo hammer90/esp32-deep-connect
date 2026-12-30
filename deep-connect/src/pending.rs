@@ -1,6 +1,8 @@
 //! Fresh requests which are not passed to the application yet, so further frames can be received
 //! while a secondary server waits for the responses of the primary one.
 
+use core::fmt;
+
 use crate::{
     frame::RequestPart,
     server::{ReplyTo, Request},
@@ -8,7 +10,6 @@ use crate::{
 };
 
 /// Memory for a request or for a part of a longer one, see [`Server::new`](crate::Server::new)
-#[derive(Debug)]
 pub struct RequestBuffer {
     pending: Option<PendingPart>,
     payload: [u8; MAX_PAYLOAD_LEN],
@@ -20,6 +21,15 @@ impl RequestBuffer {
             pending: None,
             payload: [0; MAX_PAYLOAD_LEN],
         }
+    }
+}
+
+/// Without the decrypted payload
+impl fmt::Debug for RequestBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestBuffer")
+            .field("pending", &self.pending)
+            .finish_non_exhaustive()
     }
 }
 
@@ -446,6 +456,17 @@ mod test {
             assert_eq!(made_room(&mut pending, 300), Some((1, counter, true)));
             push(&mut pending, 1, counter + 4, 300);
         }
+    }
+
+    #[test]
+    fn debug_does_not_leak_the_payload() {
+        let mut buffer = RequestBuffer::new();
+        buffer.payload.fill(123);
+
+        assert_eq!(
+            format!("{:?}", buffer),
+            "RequestBuffer { pending: None, .. }"
+        );
     }
 
     #[test]

@@ -582,6 +582,24 @@ fn invalid_config_is_refused() {
 }
 
 #[test]
+fn client_with_the_id_of_the_servers_is_refused() {
+    let server = Server::new(
+        Air::default().radio(address(1), CHANNEL),
+        SoftwareAes,
+        TestRandom,
+        NETWORK,
+        vec![Peer::new(7, KEY), Peer::new(0, KEY)],
+        request_buffers(1),
+        frame_queue(FRAME_BUFFERS),
+    )
+    .unwrap();
+
+    let result = server.with_group(GROUP_KEY, GroupConfig::default());
+
+    assert_eq!(result.err(), Some(Error::ReservedClientId));
+}
+
+#[test]
 fn servers_with_another_key_are_ignored() {
     let air = Air::accelerated(SPEED);
     let (primary, _) = start_group(&air, []);

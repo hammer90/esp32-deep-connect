@@ -287,7 +287,7 @@ let is_primary = server.role() == Role::Primary;
 ```
 
 All of them receive each request, no matter to which address it was sent, but only the primary one answers. They depend on the repetitions of a request to receive it reliably, so do not use `EspRadio::with_acknowledgements` in a group. The clients are not aware of the other servers: they accept the response of each server knowing their key and send the next request to the one which answered.
-The client id 0 is reserved for the frames between the servers.
+The client id 0 is reserved for the frames between the servers, `with_group` returns an error if one of the peers uses it.
 
 ### Timing
 
