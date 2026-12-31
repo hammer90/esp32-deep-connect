@@ -8,7 +8,7 @@ use std::{
 };
 
 use aes::{
-    cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit},
+    cipher::{BlockCipherEncrypt, KeyInit},
     Aes256,
 };
 
@@ -209,8 +209,7 @@ pub struct SoftwareAes;
 
 impl BlockCipher for SoftwareAes {
     fn encrypt_block(&mut self, key: &Key, block: &mut Block) {
-        Aes256::new(GenericArray::from_slice(key.as_bytes()))
-            .encrypt_block(GenericArray::from_mut_slice(block));
+        Aes256::new(key.as_bytes().into()).encrypt_block(block.into());
     }
 }
 

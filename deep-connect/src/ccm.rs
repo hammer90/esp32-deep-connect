@@ -112,7 +112,7 @@ fn xor(target: &mut [u8], source: &[u8]) {
 #[cfg(test)]
 mod test {
     use ::ccm::{
-        aead::{generic_array::GenericArray, AeadInPlace, KeyInit},
+        aead::{AeadInOut, KeyInit},
         consts::{U13, U8},
         Ccm,
     };
@@ -130,16 +130,16 @@ mod test {
 
     #[test]
     fn seal_matches_reference_implementation() {
-        let reference = Ccm::<Aes256, U8, U13>::new(GenericArray::from_slice(KEY.as_bytes()));
+        let reference = Ccm::<Aes256, U8, U13>::new(KEY.as_bytes().into());
         for associated_len in [1, 13, 14, 15, 26, 30, 31, 64] {
             for message_len in [0, 1, 15, 16, 17, 32, 100, 1448] {
                 let associated_data = bytes(associated_len);
                 let mut expected = bytes(message_len);
                 let expected_tag = reference
-                    .encrypt_in_place_detached(
-                        GenericArray::from_slice(&NONCE),
+                    .encrypt_inout_detached(
+                        &NONCE.into(),
                         &associated_data,
-                        &mut expected,
+                        expected.as_mut_slice().into(),
                     )
                     .unwrap();
 
