@@ -13,5 +13,5 @@ readme = "../README.md"
 
 [dependencies]
 deep-connect = { path = "../deep-connect" }
-esp-idf-sys = ">=0.38.1, <0.40"
+esp-idf-sys = "0.39.1"
 log = "0.4.34"

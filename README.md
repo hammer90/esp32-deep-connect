@@ -1,5 +1,7 @@
 # esp32-deep-connect
 
+[![CI](https://github.com/hammer90/esp32-deep-connect/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hammer90/esp32-deep-connect/actions/workflows/ci.yml)
+
 Encrypted request/response messages over raw wifi frames, made for battery powered ESP32 clients which wake up from deep sleep, send a message and wait for the answer.
 There is no scan, authentication, association or DHCP on each wake up, just one frame in each direction on the last known channel.
 

@@ -32,13 +32,6 @@ In `esp32-deep-connect` (the target `xtensa-esp32-espidf` is the default, the fi
 cargo clippy
 ```
 
-`esp-idf-sys` 0.39.0 does not compile with `libc` 0.2.192 (``cannot find value `flock` in crate `libc` ``). As `Cargo.lock` is not committed, a fresh checkout or `cargo update` needs this until there is a fixed release (`rustix` 1.1.7 requires the newer `libc`):
-
-```
-cargo update -p rustix@1.1.7 --precise 1.1.6
-cargo update -p libc --precise 0.2.191
-```
-
 ## Architecture
 
 The README describes the frame format, the exchange, the security properties and the roles of several servers. It is the specification of the protocol, so keep it up to date with each change of the behaviour.
