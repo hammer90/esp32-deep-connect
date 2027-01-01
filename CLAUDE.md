@@ -54,6 +54,14 @@ The README describes the frame format, the exchange, the security properties and
 - `FrameBuffer` accesses its data by index on purpose, iterators are much slower on Xtensa with `opt-level = "z"`.
 - `esp32-deep-connect/src/radio.rs` uses functions of ESP-IDF which are not declared in any header. They are only needed by the optional `with_...` methods of `EspRadio` and tested with v5.5.5.
 
+### Design decisions
+
+- The client has no separate calls to send and receive: `send` alone guarantees nothing, and the payload would have to be passed twice. `next_response` only follows a partial response.
+- Nothing is split automatically. Retries and the decision when to scan for the server belong to the application, too.
+- Mechanisms are not tied to a use case of the application, e.g. the announcements of the servers are just bytes.
+- The caller supplies all buffers and chooses their sizes, no hidden queues and no allocation per message: a fragmented heap is the main cause of crashes of long running server.
+- The check of ESP-IDF which refuses frames marked as `Protected Frame` can't be replaced by the linker option `--wrap`, as it is in the same object file as its caller.
+
 ### Tests
 
 Clients and servers are not updated at the same moment, so the content of the frames is pinned by unit tests with literal bytes (`frame.rs`, `peer.rs`, `beacon_format` in `group.rs`). Both sides of the simulation always run the same version and do not notice a breaking change. Extend these tests with each addition to the frames; if one of them has to be changed, the change is a breaking one.
